@@ -25,6 +25,6 @@ if ($config->botToken === '') {
     exit('Bot token not configured.');
 }
 
-$store = new StateStore($root . '/' . ltrim($config->stateDbPath, '/\\'));
+$store = StateStore::fromConfig($config);
 $bot = BotApp::create($config, $store, webhookMode: true);
 $bot->run();

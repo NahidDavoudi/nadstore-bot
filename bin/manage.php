@@ -17,7 +17,7 @@ use NadBot\State\StateStore;
 
 Dotenv::createImmutable($root)->safeLoad();
 $config = BotConfig::fromArray(array_merge(getenv(), $_ENV));
-$store = new StateStore($root . '/' . ltrim($config->stateDbPath, '/\\'));
+$store = StateStore::fromConfig($config);
 
 $cmd = $argv[1] ?? '';
 

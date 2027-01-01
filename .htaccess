@@ -4,7 +4,7 @@ Options -Indexes
     RewriteEngine On
 
     # Block direct access to internal bot directories
-    RewriteRule ^(src|bin|storage|vendor|tests)(/|$) - [F,L,NC]
+    RewriteRule ^(src|bin|storage|vendor|tests|database)(/|$) - [F,L,NC]
 
     # Block dotfiles (.env, .git, .htaccess, etc.)
     RewriteRule (^|/)\. - [F,L]

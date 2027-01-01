@@ -1,52 +1,40 @@
 # NadStore Telegram Management Bot (MVP)
 
-ربات مدیریت فروشگاه‌های NadStore برای مالکان فروشگاه (PHP 8.1+ و Nutgram). یک کلاینت نازک است که به API هر فروشگاه با توکن سرویس مجزا متصل می‌شود.
+ربات مدیریت فروشگاه‌های NadStore برای مالکان فروشگاه (PHP + Nutgram + MySQL).
 
-## پیش‌نیازها
-- PHP 8.1+ با افزونه‌های `json`, `pdo`, `pdo_sqlite`, `curl`
-- Composer
+## راه‌اندازی روی هاست اشتراکی (cPanel — بدون SSH)
 
-## راه‌اندازی محلی (Long Polling)
+۱. یک دیتابیس MySQL و یک کاربر در **cPanel → MySQL Databases** بسازید و دسترسی `ALL PRIVILEGES` بدهید.
 
-```bash
-composer install
-cp .env.example .env
+۲. در **phpMyAdmin** همان دیتابیس را انتخاب کنید و فایل `database/schema.sql` را **Import** کنید.
+
+۳. داخل همان phpMyAdmin (تب **SQL**) فروشگاه و شناسه تلگرام مالک را ثبت کنید:
+```sql
+INSERT INTO `shops` (`shop_key`, `name`, `api_base`, `api_token`, `is_active`, `created_at`, `updated_at`)
+VALUES ('meow', 'meow', 'https://nadstore.ir', 'PUT_YOUR_SERVICE_TOKEN_HERE', 1, UNIX_TIMESTAMP(), UNIX_TIMESTAMP())
+ON DUPLICATE KEY UPDATE
+    `name` = VALUES(`name`),
+    `api_base` = VALUES(`api_base`),
+    `api_token` = VALUES(`api_token`),
+    `is_active` = VALUES(`is_active`),
+    `updated_at` = VALUES(`updated_at`);
+
+INSERT INTO `allowed_users` (`telegram_user_id`, `shop_key`, `created_at`)
+VALUES (7958508995, 'meow', UNIX_TIMESTAMP())
+ON DUPLICATE KEY UPDATE
+    `shop_key` = VALUES(`shop_key`);
 ```
 
-۱. روی بک‌اند فروشگاه یک توکن سرویس تولید کنید و **فقط هش SHA-256** آن را در `.env` بک‌اند بگذارید:
+۴. فایل `.env` را از روی `.env.example` پر کنید (`TELEGRAM_BOT_TOKEN`, `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASS`).
+
+۵. برای اعلان سفارش‌های پرداخت‌شده جدید، در **cPanel → Cron Jobs** (هر ۱ دقیقه) اضافه کنید:
 ```bash
-TOKEN=$(openssl rand -hex 32)
-printf %s "$TOKEN" | sha256sum   # مقدار خروجی -> BOT_SERVICE_TOKEN_HASH در بک‌اند
+cd /home/nadclou1/public_html/nadstore/bin && php poll.php --once
 ```
+(اگر PHP پیش‌فرض CLI نسخه 8.1 است، از مسیر PHP 8.3/8.4 هاست استفاده کنید.)
 
-۲. در `.env` همین ربات فقط تنظیمات ربات را بگذارید:
-- `TELEGRAM_BOT_TOKEN`
-- `BOT_STATE_DB` (پیش‌فرض: `storage/bot_state.sqlite`)
-
-۳. فروشگاه و کاربر مجاز را در دیتابیس SQLite ثبت کنید (از داخل پوشه `bin/`):
+## تست خودکار (با MySQL محلی)
 ```bash
-cd bin
-php manage.php shop:add meow meow https://nadstore.ir <BOT_SERVICE_TOKEN>
-php manage.php user:add 7958508995 meow
-php manage.php shop:list
-php manage.php user:list
-```
-
-۴. اجرا (از داخل پوشه `bin/` یا `tests/` به‌خاطر مسیرهای نسبی `..`):
-```bash
-cd tests && php run.php   # تست‌های خودکار auth، ضدتکرار، پولینگ و موجودی
-cd bin && php bot.php     # اجرای ربات در حالت Long Polling
-cd bin && php poll.php --once
-```
-
-## استقرار تولید (Webhook)
-- فایل `public/webhook.php` را با HTTPS در دسترس قرار دهید.
-- `TELEGRAM_WEBHOOK_SECRET` را در `.env` ست کنید و webhook را با همان `secret_token` در تلگرام ثبت کنید.
-- `php bin/poll.php` را با cron (هر ۱ دقیقه با `--once`) یا سرویس supervisor/systemd اجرا کنید.
-- فایل `storage/bot_state.sqlite` را خارج از webroot و در مسیر پایدار نگه دارید.
-
-## ابطال توکن
-برای قطع فوری دسترسی ربات به یک فروشگاه، در `.env` آن فروشگاه مقدار زیر را بگذارید:
-```env
-BOT_SERVICE_TOKEN_REVOKED=true
+cd tests
+DB_HOST=127.0.0.1 DB_PORT=3306 DB_NAME=nadbot_test DB_USER=root DB_PASS=secret php run.php
 ```

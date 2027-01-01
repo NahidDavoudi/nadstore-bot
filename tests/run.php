@@ -34,12 +34,35 @@ $assert = static function (bool $cond, string $label, string $detail = '') use (
     }
 };
 
-// ── 1) Auth allow-list & single-shop isolation (DB-backed) ──────────────────
-$store = new StateStore(':memory:');
+// ── 1) Auth allow-list & single-shop isolation (MySQL-backed) ───────────────
+$testConfig = BotConfig::fromArray([
+    'DB_HOST' => getenv('DB_HOST') ?: '127.0.0.1',
+    'DB_PORT' => getenv('DB_PORT') ?: '3306',
+    'DB_NAME' => getenv('DB_NAME') ?: '',
+    'DB_USER' => getenv('DB_USER') ?: '',
+    'DB_PASS' => getenv('DB_PASS') ?: '',
+    'DB_CHARSET' => getenv('DB_CHARSET') ?: 'utf8mb4',
+]);
+if ($testConfig->dbName === '' || !str_contains(strtolower($testConfig->dbName), 'test')) {
+    fwrite(STDERR, "ERROR: Set DB_NAME (must contain 'test'), DB_USER, DB_PASS to run MySQL tests.\n");
+    exit(1);
+}
+
+$store = StateStore::fromConfig($testConfig, autoMigrate: true);
+// Reset tables for deterministic test run
+$ref = new ReflectionProperty(StateStore::class, 'pdo');
+/** @var PDO $pdo */
+$pdo = $ref->getValue($store);
+$pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
+foreach (['allowed_users', 'shops', 'processed_updates', 'shop_poll_state', 'notified_orders', 'pending_confirmations', 'user_sessions'] as $tbl) {
+    $pdo->exec("TRUNCATE TABLE `{$tbl}`");
+}
+$pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
+
 $store->upsertShop('pilot', 'پایلوت', 'https://pilot.example.com/', 'tok-pilot', true);
 $store->upsertShop('second', 'دوم', 'https://second.example.com', 'tok-second', true);
 $store->upsertShop('disabled_shop', 'غیرفعال', 'https://off.example.com', 'tok-off', false);
-$store->setAllowedUser(1001, 'pilot');
+$store->setAllowedUser(7958508995, 'pilot'); // >32-bit Telegram ID verifies BIGINT UNSIGNED
 $store->setAllowedUser(2002, 'second');
 $store->setAllowedUser(3003, 'disabled_shop');
 
@@ -50,32 +73,32 @@ try {
     $missingShopRejected = true;
 }
 
-$assert($store->resolveShopForUser(1001)['key'] === 'pilot', 'Allow-listed user 1001 maps only to pilot');
+$assert($store->resolveShopForUser(7958508995)['key'] === 'pilot', 'Allow-listed 64-bit user 7958508995 maps only to pilot');
 $assert($store->resolveShopForUser(2002)['key'] === 'second', 'Allow-listed user 2002 maps only to second');
 $assert($store->resolveShopForUser(9999) === null, 'Unknown Telegram user is rejected');
 $assert($store->resolveShopForUser(3003) === null, 'User pointing to disabled shop is rejected');
 $assert($missingShopRejected, 'Linking user to nonexistent shop is rejected');
-$assert($store->ownerUserIdsForShop('pilot') === [1001], 'Shop pilot only notifies its own owner');
+$assert($store->ownerUserIdsForShop('pilot') === [7958508995], 'Shop pilot only notifies its own owner');
 $assert($store->ownerUserIdsForShop('second') === [2002], 'Shop second only notifies its own owner');
 
 // Rebinding user updates their single shop (never two shops)
-$store->setAllowedUser(1001, 'second');
-$assert($store->resolveShopForUser(1001)['key'] === 'second' && $store->ownerUserIdsForShop('pilot') === [], 'User can only be bound to one shop at a time');
-$store->setAllowedUser(1001, 'pilot');
+$store->setAllowedUser(7958508995, 'second');
+$assert($store->resolveShopForUser(7958508995)['key'] === 'second' && $store->ownerUserIdsForShop('pilot') === [], 'User can only be bound to one shop at a time');
+$store->setAllowedUser(7958508995, 'pilot');
 
 // ── 2) Deduplication & one-time confirmation double-tap protection ──────────
-$assert($store->markUpdateProcessed(555, 1000) === true, 'First update_id=555 accepted');
-$assert($store->markUpdateProcessed(555, 1001) === false, 'Duplicate update_id=555 rejected');
+$assert($store->markUpdateProcessed(5550000001, 1000) === true, 'First 64-bit update_id accepted');
+$assert($store->markUpdateProcessed(5550000001, 1001) === false, 'Duplicate 64-bit update_id rejected');
 
-$tok = $store->createConfirmation('pilot', 1001, 42, 'کیف', 'مشکی', 10, 7, 300, 1000);
+$tok = $store->createConfirmation('pilot', 7958508995, 42, 'کیف', 'مشکی', 10, 7, 300, 1000);
 $assert($store->consumeConfirmation($tok, 2002, 'pilot', 1010) === null, 'Other user cannot consume confirmation token');
-$assert($store->consumeConfirmation($tok, 1001, 'second', 1010) === null, 'Other shop cannot consume confirmation token');
-$firstConsume = $store->consumeConfirmation($tok, 1001, 'pilot', 1010);
+$assert($store->consumeConfirmation($tok, 7958508995, 'second', 1010) === null, 'Other shop cannot consume confirmation token');
+$firstConsume = $store->consumeConfirmation($tok, 7958508995, 'pilot', 1010);
 $assert($firstConsume !== null && (int) $firstConsume['variant_id'] === 42, 'Owner consumes valid confirmation token once');
-$assert($store->consumeConfirmation($tok, 1001, 'pilot', 1011) === null, 'Double-tap on confirmation token is rejected');
+$assert($store->consumeConfirmation($tok, 7958508995, 'pilot', 1011) === null, 'Double-tap on confirmation token is rejected');
 
-$expiredTok = $store->createConfirmation('pilot', 1001, 42, 'کیف', 'مشکی', 7, 5, 60, 1000);
-$assert($store->consumeConfirmation($expiredTok, 1001, 'pilot', 1061) === null, 'Expired confirmation token is rejected');
+$expiredTok = $store->createConfirmation('pilot', 7958508995, 42, 'کیف', 'مشکی', 7, 5, 60, 1000);
+$assert($store->consumeConfirmation($expiredTok, 7958508995, 'pilot', 1061) === null, 'Expired confirmation token is rejected');
 
 // ── 3) PaidOrderPoller: first-run silence, >20 orders, moved statuses ───────
 $fakeOrders = [];

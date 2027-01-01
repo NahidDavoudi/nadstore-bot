@@ -31,7 +31,7 @@ if ($config->botToken === '') {
     exit(1);
 }
 
-$store = new StateStore($root . '/' . ltrim($config->stateDbPath, '/\\'));
+$store = StateStore::fromConfig($config);
 $bot = new Nutgram($config->botToken);
 
 do {
