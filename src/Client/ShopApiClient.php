@@ -8,6 +8,7 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Exception\RequestException;
+use NadBot\Logging\BotLogger;
 
 final class ShopApiClient implements ShopApiClientInterface
 {
@@ -87,20 +88,46 @@ final class ShopApiClient implements ShopApiClientInterface
      */
     private function request(string $method, string $uri, array $options = []): mixed
     {
+        $start = microtime(true);
         $options['headers'] = array_merge($options['headers'] ?? [], [
             'Authorization' => 'Bearer ' . $this->apiToken,
             'Accept' => 'application/json',
         ]);
 
+        $logContext = [
+            'method' => $method,
+            'uri' => ltrim($uri, '/'),
+        ];
+        if (isset($options['query']) && is_array($options['query'])) {
+            $logContext['query'] = BotLogger::redact($options['query']);
+        }
+        if (BotLogger::isDev() && isset($options['json']) && is_array($options['json'])) {
+            $logContext['body'] = BotLogger::redact($options['json']);
+        }
+
         try {
             $response = $this->http->request($method, ltrim($uri, '/'), $options);
         } catch (RequestException | GuzzleException $e) {
+            $logContext['duration_ms'] = round((microtime(true) - $start) * 1000, 2);
+            $logContext['exception'] = get_class($e);
+            BotLogger::errors()->error('API transport error: ' . $e->getMessage(), $logContext);
             throw new ApiException('خطا در ارتباط با سرور فروشگاه: ' . $e->getMessage(), 0, $e);
         }
 
         $status = $response->getStatusCode();
         $raw = (string) $response->getBody();
         $decoded = json_decode($raw, true);
+        $logContext['status'] = $status;
+        $logContext['duration_ms'] = round((microtime(true) - $start) * 1000, 2);
+
+        if ($status >= 500) {
+            BotLogger::requests()->error('api_request', $logContext);
+            BotLogger::errors()->error("API HTTP {$status}", $logContext + (BotLogger::isDev() ? ['response' => mb_substr($raw, 0, 1000)] : []));
+        } elseif ($status >= 400) {
+            BotLogger::requests()->warning('api_request', $logContext);
+        } else {
+            BotLogger::requests()->info('api_request', $logContext);
+        }
 
         if ($status >= 400) {
             $msg = is_array($decoded) && isset($decoded['message'])
@@ -113,6 +140,7 @@ final class ShopApiClient implements ShopApiClientInterface
             $msg = is_array($decoded) && isset($decoded['message'])
                 ? (string) $decoded['message']
                 : 'پاسخ نامعتبر از سرور فروشگاه.';
+            BotLogger::errors()->error($msg, $logContext + (BotLogger::isDev() ? ['response' => mb_substr($raw, 0, 1000)] : []));
             throw new ApiException($msg, $status);
         }
 

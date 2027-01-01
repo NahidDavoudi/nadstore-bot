@@ -8,6 +8,7 @@ use NadBot\Client\ApiException;
 use NadBot\Client\ShopApiClient;
 use NadBot\Config\BotConfig;
 use NadBot\Formatter\MessageFormatter;
+use NadBot\Logging\BotLogger;
 use NadBot\State\StateStore;
 use SergiX44\Nutgram\Nutgram;
 use SergiX44\Nutgram\RunningMode\Webhook;
@@ -28,21 +29,51 @@ final class BotApp
             $bot->setRunningMode($webhook);
         }
 
-        // Global middleware: strict allow-list + per-user single-shop binding + update deduplication
+        // Global exception handler: log every uncaught exception to Monolog errors channel
+        $bot->onException(static function (Nutgram $bot, \Throwable $exception): void {
+            $ctx = [
+                'update_id' => $bot->update()?->update_id,
+                'user_id'   => $bot->userId(),
+                'exception' => get_class($exception),
+                'file'      => $exception->getFile(),
+                'line'      => $exception->getLine(),
+            ];
+            if (BotLogger::isDev()) {
+                $ctx['trace'] = $exception->getTraceAsString();
+            }
+            BotLogger::errors()->error($exception->getMessage(), $ctx);
+        });
+
+        // Global middleware: strict allow-list + per-user single-shop binding + update deduplication + logging
         $bot->middleware(static function (Nutgram $bot, callable $next) use ($config, $store): void {
+            $start = microtime(true);
             $update = $bot->update();
             $updateId = $update?->update_id;
+            $userId = $bot->userId();
+            $logCtx = [
+                'update_id' => $updateId,
+                'user_id'   => $userId,
+                'type'      => $update?->getType()?->value ?? 'unknown',
+            ];
+            if (BotLogger::isDev()) {
+                $text = $bot->message()?->text ?? $bot->callbackQuery()?->data;
+                if ($text !== null) {
+                    $logCtx['input'] = $text;
+                }
+            }
+
             if ($updateId !== null && !$store->markUpdateProcessed((int) $updateId)) {
+                BotLogger::requests()->info('telegram_update_duplicate', $logCtx);
                 return; // Duplicate Telegram update retry — ignore safely
             }
 
-            $userId = $bot->userId();
             if ($userId === null) {
                 return;
             }
 
             $shop = $config->resolveShopForUser($userId);
             if ($shop === null) {
+                BotLogger::requests()->warning('telegram_update_unauthorized', $logCtx);
                 if ($bot->callbackQuery() !== null) {
                     $bot->answerCallbackQuery(text: 'دسترسی غیرمجاز.', show_alert: true);
                 } else {
@@ -51,8 +82,12 @@ final class BotApp
                 return;
             }
 
+            $logCtx['shop_key'] = $shop['key'];
             $bot->set('shop', $shop);
             $next($bot);
+
+            $logCtx['duration_ms'] = round((microtime(true) - $start) * 1000, 2);
+            BotLogger::requests()->info('telegram_update', $logCtx);
         });
 
         $clientFor = static function (Nutgram $bot): ShopApiClient {

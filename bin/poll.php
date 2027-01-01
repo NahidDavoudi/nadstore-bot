@@ -15,6 +15,7 @@ use Dotenv\Dotenv;
 use NadBot\Client\ShopApiClient;
 use NadBot\Config\BotConfig;
 use NadBot\Formatter\MessageFormatter;
+use NadBot\Logging\BotLogger;
 use NadBot\Poller\PaidOrderPoller;
 use NadBot\State\StateStore;
 use SergiX44\Nutgram\Nutgram;
@@ -22,6 +23,7 @@ use SergiX44\Nutgram\Nutgram;
 $once = in_array('--once', $argv, true);
 
 Dotenv::createImmutable($root)->safeLoad();
+BotLogger::boot($root . '/storage/logs');
 $config = BotConfig::fromArray(array_merge(getenv(), $_ENV));
 
 if ($config->botToken === '') {
@@ -56,6 +58,12 @@ do {
                 echo "[{$shopKey}] Notified {$result['notified_count']} new paid order(s).\n";
             }
         } catch (\Throwable $e) {
+            BotLogger::errors()->error('Poll error: ' . $e->getMessage(), [
+                'shop_key'  => $shopKey,
+                'exception' => get_class($e),
+                'file'      => $e->getFile(),
+                'line'      => $e->getLine(),
+            ]);
             fwrite(STDERR, "[{$shopKey}] Poll error: {$e->getMessage()}\n");
         }
     }

@@ -14,9 +14,11 @@ require_once $root . '/vendor/autoload.php';
 use Dotenv\Dotenv;
 use NadBot\Bot\BotApp;
 use NadBot\Config\BotConfig;
+use NadBot\Logging\BotLogger;
 use NadBot\State\StateStore;
 
 Dotenv::createImmutable($root)->safeLoad();
+BotLogger::boot($root . '/storage/logs');
 $config = BotConfig::fromArray(array_merge(getenv(), $_ENV));
 
 if ($config->botToken === '') {
