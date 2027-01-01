@@ -55,12 +55,14 @@ final class MessageFormatter
         return implode("\n", [
             "🏪 <b>پنل مدیریت فروشگاه {$shop}</b>",
             self::DIVIDER,
-            'به ربات مدیریت سفارش‌ها و موجودی خوش آمدید.',
-            'از دکمه‌های شیشه‌ای زیر برای کار سریع استفاده کنید:',
+            'همه امکانات مدیریت سریع فروشگاه در یک جا:',
             '',
-            '• <b>سفارش‌های پرداخت‌شده:</b> لیست و جزئیات کامل سفارش‌ها',
-            '• <b>مدیریت موجودی:</b> جستجوی محصول و تغییر ایمن موجودی',
-            '• <b>اعلان خودکار:</b> هر سفارش پرداخت‌شده جدید بلافاصله پیام می‌شود',
+            '📊 <b>آمار و داشبورد</b> — فروش امروز، ماه جاری و وضعیت سفارش‌ها',
+            '📈 <b>گزارش فروش</b> — نمودار درآمد ۷ یا ۳۰ روز اخیر',
+            '📦 <b>سفارش‌ها</b> — فیلتر وضعیت، جزئیات، کد رهگیری و تغییر وضعیت',
+            '⚠️ <b>کم‌موجودی‌ها</b> — لیست اقلام رو به اتمام با ویرایش سریع',
+            '🛍 <b>محصولات و موجودی</b> — مرور، فعال/غیرفعال‌سازی و تغییر موجودی',
+            '🏆 <b>پرفروش‌ترین‌ها</b> & 🏷 <b>تخفیف‌های فعال</b>',
         ]);
     }
 
@@ -69,13 +71,19 @@ final class MessageFormatter
         return implode("\n", [
             '❓ <b>راهنمای سریع ربات</b>',
             self::DIVIDER,
-            '• <b>/start</b> — نمایش منوی اصلی',
-            '• <b>/orders</b> — لیست آخرین سفارش‌های پرداخت‌شده',
+            '• <b>/start</b> — منوی اصلی شیشه‌ای',
+            '• <b>/stats</b> — آمار لحظه‌ای فروشگاه',
+            '• <b>/revenue</b> — نمودار فروش ۷/۳۰ روزه',
+            '• <b>/orders</b> — مدیریت و فیلتر سفارش‌ها',
+            '• <b>/lowstock</b> — محصولات کم‌موجودی',
+            '• <b>/products</b> — مرور و فعال/غیرفعال کردن محصولات',
             '• <b>/stock نام محصول</b> — جستجو و ویرایش موجودی',
+            '• <b>/top</b> — پرفروش‌ترین محصولات',
+            '• <b>/discounts</b> — کدهای تخفیف فعال',
             '• <b>/cancel</b> — لغو عملیات فعلی',
             '',
-            '💡 <i>نکته: روی شماره‌سفارش و شماره‌موبایل در جزئیات سفارش بزنید تا سریع کپی شود.</i>',
-            '🔒 <i>هر تغییر موجودی با بررسی اتمیک و یک دکمه تایید یک‌بارمصرف انجام می‌شود.</i>',
+            '💡 <i>روی شماره‌سفارش، تلفن و کد رهگیری بزنید تا سریع کپی شود.</i>',
+            '🔒 <i>تمام تغییرات موجودی، وضعیت سفارش و محصول با تایید یک‌بارمصرف انجام می‌شوند.</i>',
         ]);
     }
 
@@ -256,6 +264,211 @@ final class MessageFormatter
             'برای جلوگیری از بازنویسی اشتباه، تغییری اعمال نشد.',
             '',
             'لطفاً دوباره محصول را جستجو کنید تا موجودی واقعی را ببینید.',
+        ]);
+    }
+
+    /**
+     * @param array<string, mixed> $stats
+     */
+    public static function dashboardStatsCard(string $shopName, array $stats): string
+    {
+        $shop = self::e($shopName);
+        $totalRev = self::money($stats['total_revenue'] ?? 0);
+        $monthRev = self::money($stats['revenue_this_month'] ?? 0);
+        $paidCount = (int) ($stats['paid_orders_count'] ?? 0);
+        $pendingCount = (int) ($stats['pending_orders'] ?? 0);
+        $totalOrders = (int) ($stats['total_orders'] ?? 0);
+        $ordersToday = (int) ($stats['orders_today'] ?? 0);
+        $usersTotal = (int) ($stats['total_users'] ?? 0);
+        $usersToday = (int) ($stats['new_users_today'] ?? 0);
+        $products = (int) ($stats['total_products'] ?? 0);
+        $lowStock = (int) ($stats['low_stock_items'] ?? 0);
+
+        $lines = [
+            "📊 <b>آمار لحظه‌ای {$shop}</b>",
+            self::DIVIDER,
+            "💰 درآمد کل: <b>{$totalRev}</b>",
+            "📅 درآمد این ماه: <b>{$monthRev}</b>",
+            '',
+            '📦 <b>سفارش‌ها</b>',
+            "• سفارش‌های امروز: <code>{$ordersToday}</code>",
+            "• پرداخت‌شده (فعال): <code>{$paidCount}</code>",
+            "• در انتظار پرداخت: <code>{$pendingCount}</code>",
+            "• کل سفارش‌ها: <code>{$totalOrders}</code>",
+            '',
+            '🏪 <b>وضعیت فروشگاه</b>',
+            "• محصولات فعال: <code>{$products}</code>",
+            "• اقلام کم‌موجودی: <code>{$lowStock}</code>",
+            "• کاربران فعال: <code>{$usersTotal}</code> (امروز: <code>+{$usersToday}</code>)",
+        ];
+
+        $statusMap = is_array($stats['order_status'] ?? null) ? $stats['order_status'] : [];
+        if ($statusMap !== []) {
+            $lines[] = '';
+            $lines[] = '📌 <b>تفکیک وضعیت سفارش‌ها</b>';
+            foreach ($statusMap as $st => $cnt) {
+                $badge = self::statusBadge((string) $st);
+                $lines[] = "• {$badge}: <code>" . (int) $cnt . '</code>';
+            }
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $rows
+     */
+    public static function revenueChartCard(int $days, array $rows): string
+    {
+        $lines = [
+            "📈 <b>گزارش فروش {$days} روز اخیر</b>",
+            self::DIVIDER,
+        ];
+
+        if ($rows === []) {
+            $lines[] = '📭 در این بازه زمانی سفارش پرداخت‌شده‌ای ثبت نشده است.';
+            return implode("\n", $lines);
+        }
+
+        $maxRev = 1;
+        $totalRev = 0;
+        $totalOrders = 0;
+        foreach ($rows as $row) {
+            $rev = (int) round((float) ($row['revenue'] ?? 0));
+            $maxRev = max($maxRev, $rev);
+            $totalRev += $rev;
+            $totalOrders += (int) ($row['order_count'] ?? 0);
+        }
+
+        $lines[] = '💰 جمع بازه: <b>' . self::money($totalRev) . "</b>  |  📦 <b>{$totalOrders}</b> سفارش";
+        $lines[] = '';
+
+        foreach (array_slice($rows, -12) as $row) {
+            $date = self::e((string) ($row['date'] ?? ''));
+            $rev = (int) round((float) ($row['revenue'] ?? 0));
+            $cnt = (int) ($row['order_count'] ?? 0);
+            $filled = (int) max(1, round(($rev / $maxRev) * 10));
+            $bar = str_repeat('█', $filled) . str_repeat('░', max(0, 10 - $filled));
+            $lines[] = "<code>{$date}</code> {$bar}\n   └ <b>" . self::money($rev) . "</b> ({$cnt} سفارش)";
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $products
+     */
+    public static function topProductsCard(array $products): string
+    {
+        $lines = [
+            '🏆 <b>پرفروش‌ترین محصولات</b>',
+            self::DIVIDER,
+        ];
+
+        if ($products === []) {
+            $lines[] = '📭 هنوز آمار فروشی ثبت نشده است.';
+            return implode("\n", $lines);
+        }
+
+        $medals = ['🥇', '🥈', '🥉'];
+        foreach (array_values($products) as $idx => $p) {
+            $rank = $medals[$idx] ?? '•';
+            $name = self::e((string) ($p['name'] ?? 'محصول'));
+            $sold = (int) ($p['total_sold'] ?? 0);
+            $rev = self::money($p['total_revenue'] ?? 0);
+            $lines[] = "{$rank} <b>{$name}</b>\n   └ فروش: <code>{$sold}</code> عدد  |  {$rev}";
+        }
+
+        return implode("\n", $lines);
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $items
+     */
+    public static function lowStockCard(array $items, int $threshold): string
+    {
+        $lines = [
+            "⚠️ <b>محصولات کم‌موجودی (≤ {$threshold})</b>",
+            self::DIVIDER,
+        ];
+
+        if ($items === []) {
+            $lines[] = '🎉 عالی! هیچ محصول کم‌موجودی وجود ندارد.';
+            return implode("\n", $lines);
+        }
+
+        $lines[] = 'تعداد موارد نیازمند شارژ: <b>' . count($items) . '</b>';
+        $lines[] = '👇 برای ویرایش سریع موجودی روی هر مورد بزنید:';
+        return implode("\n", $lines);
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $discounts
+     */
+    public static function activeDiscountsCard(array $discounts): string
+    {
+        $lines = [
+            '🏷 <b>کدهای تخفیف فعال</b>',
+            self::DIVIDER,
+        ];
+
+        if ($discounts === []) {
+            $lines[] = '📭 در حال حاضر کد تخفیف فعالی وجود ندارد.';
+            return implode("\n", $lines);
+        }
+
+        foreach ($discounts as $d) {
+            $code = self::e((string) ($d['code'] ?? ''));
+            $type = (string) ($d['type'] ?? 'percent');
+            $val = (int) ($d['value'] ?? 0);
+            $valLabel = $type === 'percent' ? "{$val}٪" : self::money($val);
+            $used = (int) ($d['used_count'] ?? 0);
+            $max = $d['max_uses'] !== null ? (int) $d['max_uses'] : null;
+            $usageLabel = $max !== null ? "{$used} / {$max}" : "{$used} / ∞";
+            $validTo = self::e((string) ($d['valid_to'] ?? '—'));
+
+            $lines[] = "• <code>{$code}</code> — <b>{$valLabel}</b>\n   └ مصرف: <code>{$usageLabel}</code>  |  انقضا: <code>{$validTo}</code>";
+        }
+
+        return implode("\n", $lines);
+    }
+
+    public static function orderStatusConfirmCard(
+        string $orderNumber,
+        string $newStatus,
+        ?string $trackingCode = null,
+    ): string {
+        $num = self::e($orderNumber);
+        $badge = self::statusBadge($newStatus);
+
+        $lines = [
+            '⚠️ <b>تایید تغییر وضعیت سفارش</b>',
+            self::DIVIDER,
+            "🧾 سفارش: <code>{$num}</code>",
+            "📌 وضعیت جدید: <b>{$badge}</b>",
+        ];
+
+        if ($trackingCode !== null && trim($trackingCode) !== '') {
+            $lines[] = '📮 کد رهگیری: <code>' . self::e(trim($trackingCode)) . '</code>';
+        }
+
+        $lines[] = '';
+        $lines[] = 'آیا این تغییر را تایید می‌کنید؟';
+        return implode("\n", $lines);
+    }
+
+    public static function productToggleConfirmCard(string $productName, bool $willBeActive): string
+    {
+        $name = self::e($productName);
+        $target = $willBeActive ? '🟢 فعال (نمایش در فروشگاه)' : '🔴 غیرفعال (مخفی از فروشگاه)';
+
+        return implode("\n", [
+            '⚠️ <b>تایید تغییر وضعیت محصول</b>',
+            self::DIVIDER,
+            "📦 محصول: <b>{$name}</b>",
+            "🔄 وضعیت جدید: <b>{$target}</b>",
+            '',
+            'آیا مطمئن هستید؟',
         ]);
     }
 }

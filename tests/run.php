@@ -54,7 +54,7 @@ $ref = new ReflectionProperty(StateStore::class, 'pdo');
 /** @var PDO $pdo */
 $pdo = $ref->getValue($store);
 $pdo->exec('SET FOREIGN_KEY_CHECKS = 0');
-foreach (['allowed_users', 'shops', 'processed_updates', 'shop_poll_state', 'notified_orders', 'pending_confirmations', 'user_sessions'] as $tbl) {
+foreach (['allowed_users', 'shops', 'processed_updates', 'shop_poll_state', 'notified_orders', 'pending_confirmations', 'user_sessions', 'action_confirmations'] as $tbl) {
     $pdo->exec("TRUNCATE TABLE `{$tbl}`");
 }
 $pdo->exec('SET FOREIGN_KEY_CHECKS = 1');
@@ -100,6 +100,12 @@ $assert($store->consumeConfirmation($tok, 7958508995, 'pilot', 1011) === null, '
 $expiredTok = $store->createConfirmation('pilot', 7958508995, 42, 'کیف', 'مشکی', 7, 5, 60, 1000);
 $assert($store->consumeConfirmation($expiredTok, 7958508995, 'pilot', 1061) === null, 'Expired confirmation token is rejected');
 
+$actTok = $store->createActionConfirmation('pilot', 7958508995, 'order_status', ['order_id' => 12, 'status' => 'shipped'], 300, 1000);
+$assert($store->consumeActionConfirmation($actTok, 2002, 'pilot', 1010) === null, 'Other user cannot consume action token');
+$firstAct = $store->consumeActionConfirmation($actTok, 7958508995, 'pilot', 1010);
+$assert($firstAct !== null && $firstAct['action_type'] === 'order_status', 'Owner consumes action confirmation token once');
+$assert($store->consumeActionConfirmation($actTok, 7958508995, 'pilot', 1011) === null, 'Double-tap on action confirmation token is rejected');
+
 // ── 3) PaidOrderPoller: first-run silence, >20 orders, moved statuses ───────
 $fakeOrders = [];
 for ($i = 1; $i <= 3; $i++) {
@@ -134,10 +140,19 @@ $fakeClient = new class($fakeOrders) implements ShopApiClientInterface {
         ];
     }
 
+    public function listOrders(int $page = 1, int $limit = 10, ?string $status = 'paid_group', ?string $paidSince = null): array { return $this->listPaidOrders($page, $limit, $paidSince); }
     public function getOrder(int $orderId): array { return []; }
+    public function updateOrderStatus(int $orderId, string $status, ?string $trackingCode = null): array { return []; }
     public function searchProducts(string $query, int $limit = 10): array { return []; }
+    public function listProducts(int $page = 1, int $limit = 8, string $query = ''): array { return ['data' => [], 'total' => 0, 'page' => 1, 'limit' => $limit, 'last_page' => 1]; }
     public function getProduct(int $productId): array { return []; }
+    public function toggleProductActive(int $productId): array { return []; }
     public function updateVariantStock(int $variantId, int $newQuantity, int $expectedQuantity): array { return []; }
+    public function getDashboardStats(): array { return []; }
+    public function getLowStockProducts(int $threshold = 5): array { return []; }
+    public function getRevenue(int $days = 7): array { return []; }
+    public function getTopProducts(int $limit = 5): array { return []; }
+    public function getActiveDiscounts(): array { return []; }
 };
 
 $poller = new PaidOrderPoller('pilot', $fakeClient, $store);
@@ -213,6 +228,23 @@ $assert($conflictStatus === 409, 'ShopApiClient surfaces HTTP 409 stock conflict
 $api->listPaidOrders(1, 100, '2027-01-01 09:00:00');
 $query3 = $history[2]['request']->getUri()->getQuery();
 $assert(str_contains($query3, 'status=paid_group') && str_contains($query3, 'paid_since='), 'listPaidOrders sends status=paid_group and paid_since', $query3);
+
+// ── 5) Extra owner endpoints (order status, stats, product toggle) ──────────
+$extraMock = new MockHandler([
+    new Response(200, ['Content-Type' => 'application/json'], json_encode(['success' => true, 'data' => ['id' => 12, 'status' => 'shipped']])),
+    new Response(200, ['Content-Type' => 'application/json'], json_encode(['success' => true, 'data' => ['paid_orders_count' => 8]])),
+    new Response(200, ['Content-Type' => 'application/json'], json_encode(['success' => true, 'data' => ['id' => 5, 'is_active' => 0]])),
+]);
+$extraHistory = [];
+$extraStack = HandlerStack::create($extraMock);
+$extraStack->push(Middleware::history($extraHistory));
+$extraApi = new ShopApiClient('https://pilot.example.com', 'secret-tok', new Client(['handler' => $extraStack, 'http_errors' => false]));
+
+$stRes = $extraApi->updateOrderStatus(12, 'shipped', 'TRK-99');
+$stBody = json_decode((string) $extraHistory[0]['request']->getBody(), true);
+$assert(($stRes['status'] ?? '') === 'shipped' && $stBody === ['status' => 'shipped', 'tracking_code' => 'TRK-99'], 'updateOrderStatus sends PATCH status + tracking_code');
+$assert((int) ($extraApi->getDashboardStats()['paid_orders_count'] ?? 0) === 8, 'getDashboardStats fetches stats endpoint');
+$assert((int) ($extraApi->toggleProductActive(5)['is_active'] ?? 1) === 0, 'toggleProductActive calls PATCH toggle endpoint');
 
 echo "\nBot tests: {$passed} passed, {$failed} failed.\n";
 exit($failed > 0 ? 1 : 0);

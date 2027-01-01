@@ -29,11 +29,18 @@ final class ShopApiClient implements ShopApiClientInterface
 
     public function listPaidOrders(int $page = 1, int $limit = 100, ?string $paidSince = null): array
     {
+        return $this->listOrders($page, $limit, 'paid_group', $paidSince);
+    }
+
+    public function listOrders(int $page = 1, int $limit = 10, ?string $status = 'paid_group', ?string $paidSince = null): array
+    {
         $query = [
-            'status' => 'paid_group',
             'page' => max(1, $page),
             'limit' => max(1, min(100, $limit)),
         ];
+        if ($status !== null && trim($status) !== '' && $status !== 'all') {
+            $query['status'] = trim($status);
+        }
         if ($paidSince !== null && trim($paidSince) !== '') {
             $query['paid_since'] = trim($paidSince);
         }
@@ -54,21 +61,50 @@ final class ShopApiClient implements ShopApiClientInterface
         return is_array($data) ? $data : [];
     }
 
+    public function updateOrderStatus(int $orderId, string $status, ?string $trackingCode = null): array
+    {
+        $body = ['status' => trim($status)];
+        if ($trackingCode !== null && trim($trackingCode) !== '') {
+            $body['tracking_code'] = trim($trackingCode);
+        }
+        $data = $this->request('PATCH', "api/v1/admin/orders/{$orderId}/status", ['json' => $body]);
+        return is_array($data) ? $data : [];
+    }
+
     public function searchProducts(string $query, int $limit = 10): array
     {
-        $data = $this->request('GET', 'api/v1/products', [
-            'query' => [
-                'q' => trim($query),
-                'limit' => max(1, min(25, $limit)),
-                'include_inactive' => 'true',
-            ],
-        ]);
-        return is_array($data['data'] ?? null) ? $data['data'] : [];
+        return $this->listProducts(1, $limit, $query)['data'];
+    }
+
+    public function listProducts(int $page = 1, int $limit = 8, string $query = ''): array
+    {
+        $params = [
+            'page' => max(1, $page),
+            'limit' => max(1, min(25, $limit)),
+            'include_inactive' => 'true',
+        ];
+        if (trim($query) !== '') {
+            $params['q'] = trim($query);
+        }
+        $data = $this->request('GET', 'api/v1/products', ['query' => $params]);
+        return [
+            'data' => is_array($data['data'] ?? null) ? $data['data'] : [],
+            'total' => (int) ($data['total'] ?? 0),
+            'page' => (int) ($data['page'] ?? $page),
+            'limit' => (int) ($data['limit'] ?? $limit),
+            'last_page' => (int) ($data['last_page'] ?? 1),
+        ];
     }
 
     public function getProduct(int $productId): array
     {
         $data = $this->request('GET', "api/v1/products/{$productId}");
+        return is_array($data) ? $data : [];
+    }
+
+    public function toggleProductActive(int $productId): array
+    {
+        $data = $this->request('PATCH', "api/v1/admin/products/{$productId}/toggle");
         return is_array($data) ? $data : [];
     }
 
@@ -80,6 +116,42 @@ final class ShopApiClient implements ShopApiClientInterface
                 'expected_quantity' => $expectedQuantity,
             ],
         ]);
+        return is_array($data) ? $data : [];
+    }
+
+    public function getDashboardStats(): array
+    {
+        $data = $this->request('GET', 'api/v1/admin/dashboard/stats');
+        return is_array($data) ? $data : [];
+    }
+
+    public function getLowStockProducts(int $threshold = 5): array
+    {
+        $data = $this->request('GET', 'api/v1/admin/dashboard/products/low-stock', [
+            'query' => ['threshold' => max(0, $threshold)],
+        ]);
+        return is_array($data) ? $data : [];
+    }
+
+    public function getRevenue(int $days = 7): array
+    {
+        $data = $this->request('GET', 'api/v1/admin/dashboard/revenue', [
+            'query' => ['days' => max(1, min(90, $days))],
+        ]);
+        return is_array($data) ? $data : [];
+    }
+
+    public function getTopProducts(int $limit = 5): array
+    {
+        $data = $this->request('GET', 'api/v1/admin/dashboard/products/top', [
+            'query' => ['limit' => max(1, min(20, $limit))],
+        ]);
+        return is_array($data) ? $data : [];
+    }
+
+    public function getActiveDiscounts(): array
+    {
+        $data = $this->request('GET', 'api/v1/admin/discounts/active');
         return is_array($data) ? $data : [];
     }
 

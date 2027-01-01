@@ -75,6 +75,18 @@ CREATE TABLE IF NOT EXISTS `user_sessions` (
     PRIMARY KEY (`user_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS `action_confirmations` (
+    `token`       VARCHAR(64)     NOT NULL,
+    `shop_key`    VARCHAR(64)     NOT NULL,
+    `user_id`     BIGINT UNSIGNED NOT NULL,
+    `action_type` VARCHAR(64)     NOT NULL,
+    `payload`     LONGTEXT        NOT NULL,
+    `expires_at`  BIGINT UNSIGNED NOT NULL,
+    `consumed_at` BIGINT UNSIGNED NULL DEFAULT NULL,
+    PRIMARY KEY (`token`),
+    KEY `idx_action_confirm_user_shop` (`user_id`, `shop_key`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- -----------------------------------------------------------------------------
 -- Example seed (run in phpMyAdmin SQL tab with your real service token):
 -- -----------------------------------------------------------------------------

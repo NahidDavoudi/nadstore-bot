@@ -125,6 +125,20 @@ final class StateStore
                 PRIMARY KEY (`user_id`)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
         ");
+
+        $this->pdo->exec("
+            CREATE TABLE IF NOT EXISTS `action_confirmations` (
+                `token`       VARCHAR(64)     NOT NULL,
+                `shop_key`    VARCHAR(64)     NOT NULL,
+                `user_id`     BIGINT UNSIGNED NOT NULL,
+                `action_type` VARCHAR(64)     NOT NULL,
+                `payload`     LONGTEXT        NOT NULL,
+                `expires_at`  BIGINT UNSIGNED NOT NULL,
+                `consumed_at` BIGINT UNSIGNED NULL DEFAULT NULL,
+                PRIMARY KEY (`token`),
+                KEY `idx_action_confirm_user_shop` (`user_id`, `shop_key`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
     }
 
     /**
@@ -327,6 +341,83 @@ final class StateStore
     public function clearSession(int $userId): void
     {
         $this->pdo->prepare('DELETE FROM `user_sessions` WHERE `user_id` = ?')->execute([$userId]);
+    }
+
+    /**
+     * Create a generic single-use confirmation token (for order status updates, product toggles, etc.).
+     *
+     * @param array<string, mixed> $payload
+     */
+    public function createActionConfirmation(
+        string $shopKey,
+        int $userId,
+        string $actionType,
+        array $payload,
+        int $ttlSeconds = 300,
+        ?int $now = null,
+    ): string {
+        $token = bin2hex(random_bytes(8));
+        $ts = $now ?? time();
+        $stmt = $this->pdo->prepare('
+            INSERT INTO `action_confirmations`
+                (`token`, `shop_key`, `user_id`, `action_type`, `payload`, `expires_at`, `consumed_at`)
+            VALUES (?, ?, ?, ?, ?, ?, NULL)
+        ');
+        $stmt->execute([
+            $token,
+            $shopKey,
+            $userId,
+            $actionType,
+            json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR),
+            $ts + $ttlSeconds,
+        ]);
+        return $token;
+    }
+
+    /**
+     * Atomically consume a generic action confirmation token.
+     *
+     * @return array{action_type: string, payload: array<string, mixed>}|null
+     */
+    public function consumeActionConfirmation(string $token, int $userId, string $shopKey, ?int $now = null): ?array
+    {
+        $ts = $now ?? time();
+        $this->pdo->beginTransaction();
+        try {
+            $update = $this->pdo->prepare('
+                UPDATE `action_confirmations`
+                SET `consumed_at` = ?
+                WHERE `token` = ?
+                  AND `user_id` = ?
+                  AND `shop_key` = ?
+                  AND `consumed_at` IS NULL
+                  AND `expires_at` >= ?
+            ');
+            $update->execute([$ts, $token, $userId, $shopKey, $ts]);
+
+            if ($update->rowCount() !== 1) {
+                $this->pdo->rollBack();
+                return null;
+            }
+
+            $select = $this->pdo->prepare('SELECT `action_type`, `payload` FROM `action_confirmations` WHERE `token` = ? LIMIT 1');
+            $select->execute([$token]);
+            $row = $select->fetch();
+            $this->pdo->commit();
+            if (!$row) {
+                return null;
+            }
+            $payload = json_decode((string) $row['payload'], true);
+            return [
+                'action_type' => (string) $row['action_type'],
+                'payload' => is_array($payload) ? $payload : [],
+            ];
+        } catch (\Throwable $e) {
+            if ($this->pdo->inTransaction()) {
+                $this->pdo->rollBack();
+            }
+            throw $e;
+        }
     }
 
     // ── Shops & Allow-list (MySQL settings) ──────────────────────────────────
