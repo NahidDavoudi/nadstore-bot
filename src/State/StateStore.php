@@ -24,12 +24,30 @@ final class StateStore
             PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
         ]);
         $this->pdo->exec('PRAGMA journal_mode = WAL;');
+        $this->pdo->exec('PRAGMA foreign_keys = ON;');
         $this->migrate();
     }
 
     private function migrate(): void
     {
         $this->pdo->exec('
+            CREATE TABLE IF NOT EXISTS shops (
+                shop_key TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                api_base TEXT NOT NULL,
+                api_token TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS allowed_users (
+                telegram_user_id INTEGER PRIMARY KEY,
+                shop_key TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (shop_key) REFERENCES shops(shop_key) ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS processed_updates (
                 update_id INTEGER PRIMARY KEY,
                 processed_at INTEGER NOT NULL
@@ -260,5 +278,158 @@ final class StateStore
     public function clearSession(int $userId): void
     {
         $this->pdo->prepare('DELETE FROM user_sessions WHERE user_id = ?')->execute([$userId]);
+    }
+
+    // ── Shops & Allow-list (DB-backed settings) ──────────────────────────────
+
+    public function upsertShop(
+        string $shopKey,
+        string $name,
+        string $apiBase,
+        string $apiToken,
+        bool $isActive = true,
+        ?int $now = null,
+    ): void {
+        $key = strtolower(trim($shopKey));
+        $base = rtrim(trim($apiBase), '/');
+        $token = trim($apiToken);
+        $label = trim($name);
+
+        if ($key === '' || !preg_match('/^[a-z0-9_]+$/', $key)) {
+            throw new \InvalidArgumentException('shop_key must contain only lowercase letters, digits, or underscore.');
+        }
+        if ($base === '' || $token === '') {
+            throw new \InvalidArgumentException('api_base and api_token are required.');
+        }
+        $ts = $now ?? time();
+
+        $stmt = $this->pdo->prepare('
+            INSERT INTO shops (shop_key, name, api_base, api_token, is_active, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(shop_key) DO UPDATE SET
+                name = excluded.name,
+                api_base = excluded.api_base,
+                api_token = excluded.api_token,
+                is_active = excluded.is_active,
+                updated_at = excluded.updated_at
+        ');
+        $stmt->execute([$key, $label !== '' ? $label : $key, $base, $token, $isActive ? 1 : 0, $ts, $ts]);
+    }
+
+    public function setShopActive(string $shopKey, bool $isActive, ?int $now = null): bool
+    {
+        $key = strtolower(trim($shopKey));
+        $stmt = $this->pdo->prepare('UPDATE shops SET is_active = ?, updated_at = ? WHERE shop_key = ?');
+        $stmt->execute([$isActive ? 1 : 0, $now ?? time(), $key]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * @return array<int, array{key: string, name: string, api_base: string, api_token: string, is_active: int}>
+     */
+    public function listShops(bool $activeOnly = false): array
+    {
+        $sql = $activeOnly
+            ? 'SELECT shop_key, name, api_base, api_token, is_active FROM shops WHERE is_active = 1 ORDER BY shop_key ASC'
+            : 'SELECT shop_key, name, api_base, api_token, is_active FROM shops ORDER BY shop_key ASC';
+        $rows = $this->pdo->query($sql)->fetchAll();
+        return array_map(static fn(array $r): array => [
+            'key' => (string) $r['shop_key'],
+            'name' => (string) $r['name'],
+            'api_base' => (string) $r['api_base'],
+            'api_token' => (string) $r['api_token'],
+            'is_active' => (int) $r['is_active'],
+        ], $rows);
+    }
+
+    public function setAllowedUser(int $telegramUserId, string $shopKey, ?int $now = null): void
+    {
+        $key = strtolower(trim($shopKey));
+        if ($telegramUserId <= 0) {
+            throw new \InvalidArgumentException('telegram_user_id must be a positive integer.');
+        }
+
+        $exists = $this->pdo->prepare('SELECT 1 FROM shops WHERE shop_key = ? LIMIT 1');
+        $exists->execute([$key]);
+        if (!$exists->fetchColumn()) {
+            throw new \InvalidArgumentException("Shop '{$key}' does not exist.");
+        }
+
+        $stmt = $this->pdo->prepare('
+            INSERT INTO allowed_users (telegram_user_id, shop_key, created_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(telegram_user_id) DO UPDATE SET
+                shop_key = excluded.shop_key
+        ');
+        $stmt->execute([$telegramUserId, $key, $now ?? time()]);
+    }
+
+    public function removeAllowedUser(int $telegramUserId): bool
+    {
+        $stmt = $this->pdo->prepare('DELETE FROM allowed_users WHERE telegram_user_id = ?');
+        $stmt->execute([$telegramUserId]);
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Resolve the single active shop bound to a Telegram user ID.
+     *
+     * @return array{key: string, name: string, api_base: string, api_token: string}|null
+     */
+    public function resolveShopForUser(int $telegramUserId): ?array
+    {
+        $stmt = $this->pdo->prepare('
+            SELECT s.shop_key, s.name, s.api_base, s.api_token
+            FROM allowed_users u
+            JOIN shops s ON s.shop_key = u.shop_key
+            WHERE u.telegram_user_id = ? AND s.is_active = 1
+            LIMIT 1
+        ');
+        $stmt->execute([$telegramUserId]);
+        $row = $stmt->fetch();
+        if (!$row) {
+            return null;
+        }
+        return [
+            'key' => (string) $row['shop_key'],
+            'name' => (string) $row['name'],
+            'api_base' => (string) $row['api_base'],
+            'api_token' => (string) $row['api_token'],
+        ];
+    }
+
+    /**
+     * @return int[]
+     */
+    public function ownerUserIdsForShop(string $shopKey): array
+    {
+        $key = strtolower(trim($shopKey));
+        $stmt = $this->pdo->prepare('
+            SELECT u.telegram_user_id
+            FROM allowed_users u
+            JOIN shops s ON s.shop_key = u.shop_key
+            WHERE u.shop_key = ? AND s.is_active = 1
+            ORDER BY u.telegram_user_id ASC
+        ');
+        $stmt->execute([$key]);
+        return array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+    }
+
+    /**
+     * @return array<int, array{telegram_user_id: int, shop_key: string, shop_is_active: int}>
+     */
+    public function listAllowedUsers(): array
+    {
+        $rows = $this->pdo->query('
+            SELECT u.telegram_user_id, u.shop_key, s.is_active AS shop_is_active
+            FROM allowed_users u
+            JOIN shops s ON s.shop_key = u.shop_key
+            ORDER BY u.shop_key ASC, u.telegram_user_id ASC
+        ')->fetchAll();
+        return array_map(static fn(array $r): array => [
+            'telegram_user_id' => (int) $r['telegram_user_id'],
+            'shop_key' => (string) $r['shop_key'],
+            'shop_is_active' => (int) $r['shop_is_active'],
+        ], $rows);
     }
 }

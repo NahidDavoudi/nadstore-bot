@@ -34,31 +34,36 @@ $assert = static function (bool $cond, string $label, string $detail = '') use (
     }
 };
 
-// ── 1) Auth allow-list & single-shop isolation ──────────────────────────────
-$config = BotConfig::fromArray([
-    'TELEGRAM_BOT_TOKEN' => '123:abc',
-    'TELEGRAM_ALLOWED_USERS_JSON' => json_encode([
-        '1001' => 'pilot',
-        '2002' => 'second',
-        '3003' => 'missing_shop',
-    ]),
-    'SHOP_PILOT_NAME' => 'پایلوت',
-    'SHOP_PILOT_API_BASE' => 'https://pilot.example.com/',
-    'SHOP_PILOT_API_TOKEN' => 'tok-pilot',
-    'SHOP_SECOND_NAME' => 'دوم',
-    'SHOP_SECOND_API_BASE' => 'https://second.example.com',
-    'SHOP_SECOND_API_TOKEN' => 'tok-second',
-]);
+// ── 1) Auth allow-list & single-shop isolation (DB-backed) ──────────────────
+$store = new StateStore(':memory:');
+$store->upsertShop('pilot', 'پایلوت', 'https://pilot.example.com/', 'tok-pilot', true);
+$store->upsertShop('second', 'دوم', 'https://second.example.com', 'tok-second', true);
+$store->upsertShop('disabled_shop', 'غیرفعال', 'https://off.example.com', 'tok-off', false);
+$store->setAllowedUser(1001, 'pilot');
+$store->setAllowedUser(2002, 'second');
+$store->setAllowedUser(3003, 'disabled_shop');
 
-$assert($config->resolveShopForUser(1001)['key'] === 'pilot', 'Allow-listed user 1001 maps only to pilot');
-$assert($config->resolveShopForUser(2002)['key'] === 'second', 'Allow-listed user 2002 maps only to second');
-$assert($config->resolveShopForUser(9999) === null, 'Unknown Telegram user is rejected');
-$assert($config->resolveShopForUser(3003) === null, 'User pointing to unconfigured shop is rejected');
-$assert($config->ownerUserIdsForShop('pilot') === [1001], 'Shop pilot only notifies its own owner');
-$assert($config->ownerUserIdsForShop('second') === [2002], 'Shop second only notifies its own owner');
+$missingShopRejected = false;
+try {
+    $store->setAllowedUser(4004, 'missing_shop');
+} catch (\InvalidArgumentException) {
+    $missingShopRejected = true;
+}
+
+$assert($store->resolveShopForUser(1001)['key'] === 'pilot', 'Allow-listed user 1001 maps only to pilot');
+$assert($store->resolveShopForUser(2002)['key'] === 'second', 'Allow-listed user 2002 maps only to second');
+$assert($store->resolveShopForUser(9999) === null, 'Unknown Telegram user is rejected');
+$assert($store->resolveShopForUser(3003) === null, 'User pointing to disabled shop is rejected');
+$assert($missingShopRejected, 'Linking user to nonexistent shop is rejected');
+$assert($store->ownerUserIdsForShop('pilot') === [1001], 'Shop pilot only notifies its own owner');
+$assert($store->ownerUserIdsForShop('second') === [2002], 'Shop second only notifies its own owner');
+
+// Rebinding user updates their single shop (never two shops)
+$store->setAllowedUser(1001, 'second');
+$assert($store->resolveShopForUser(1001)['key'] === 'second' && $store->ownerUserIdsForShop('pilot') === [], 'User can only be bound to one shop at a time');
+$store->setAllowedUser(1001, 'pilot');
 
 // ── 2) Deduplication & one-time confirmation double-tap protection ──────────
-$store = new StateStore(':memory:');
 $assert($store->markUpdateProcessed(555, 1000) === true, 'First update_id=555 accepted');
 $assert($store->markUpdateProcessed(555, 1001) === false, 'Duplicate update_id=555 rejected');
 

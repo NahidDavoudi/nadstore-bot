@@ -68,7 +68,7 @@ final class BotApp
                 return;
             }
 
-            $shop = $config->resolveShopForUser($userId);
+            $shop = $store->resolveShopForUser($userId);
             if ($shop === null) {
                 BotLogger::requests()->warning('telegram_update_unauthorized', $logCtx);
                 if ($bot->callbackQuery() !== null) {

@@ -35,8 +35,9 @@ $store = new StateStore($root . '/' . ltrim($config->stateDbPath, '/\\'));
 $bot = new Nutgram($config->botToken);
 
 do {
-    foreach ($config->shops as $shopKey => $shop) {
-        $owners = $config->ownerUserIdsForShop($shopKey);
+    foreach ($store->listShops(activeOnly: true) as $shop) {
+        $shopKey = $shop['key'];
+        $owners = $store->ownerUserIdsForShop($shopKey);
         if ($owners === []) {
             continue;
         }

@@ -19,16 +19,24 @@ TOKEN=$(openssl rand -hex 32)
 printf %s "$TOKEN" | sha256sum   # مقدار خروجی -> BOT_SERVICE_TOKEN_HASH در بک‌اند
 ```
 
-۲. در `.env` همین ربات تنظیم کنید:
+۲. در `.env` همین ربات فقط تنظیمات ربات را بگذارید:
 - `TELEGRAM_BOT_TOKEN`
-- `TELEGRAM_ALLOWED_USERS_JSON` (مثلاً `{"123456789":"pilot"}`)
-- `SHOP_PILOT_NAME`, `SHOP_PILOT_API_BASE`, `SHOP_PILOT_API_TOKEN` (مقدار خام `$TOKEN`)
+- `BOT_STATE_DB` (پیش‌فرض: `storage/bot_state.sqlite`)
 
-۳. اجرا:
+۳. فروشگاه و کاربر مجاز را در دیتابیس SQLite ثبت کنید (از داخل پوشه `bin/`):
 ```bash
-php tests/run.php       # تست‌های خودکار auth، ضدتکرار، پولینگ و موجودی
-php bin/bot.php         # اجرای ربات در حالت Long Polling
-php bin/poll.php --once # یک دور پولینگ سفارش‌های پرداخت‌شده (بار اول فقط seed می‌کند)
+cd bin
+php manage.php shop:add meow meow https://nadstore.ir <BOT_SERVICE_TOKEN>
+php manage.php user:add 7958508995 meow
+php manage.php shop:list
+php manage.php user:list
+```
+
+۴. اجرا (از داخل پوشه `bin/` یا `tests/` به‌خاطر مسیرهای نسبی `..`):
+```bash
+cd tests && php run.php   # تست‌های خودکار auth، ضدتکرار، پولینگ و موجودی
+cd bin && php bot.php     # اجرای ربات در حالت Long Polling
+cd bin && php poll.php --once
 ```
 
 ## استقرار تولید (Webhook)
