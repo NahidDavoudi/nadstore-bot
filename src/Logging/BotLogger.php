@@ -33,7 +33,7 @@ final class BotLogger
 
     public static function boot(?string $logPath = null, ?string $appEnv = null): void
     {
-        self::$logPath = $logPath ?? dirname(__DIR__, 2) . '/storage/logs';
+        self::$logPath = $logPath ?? '../../storage/logs';
         $env = $appEnv ?? (string) (getenv('APP_ENV') ?: ($_ENV['APP_ENV'] ?? 'production'));
         self::$isDev = strtolower(trim($env)) === 'development';
 

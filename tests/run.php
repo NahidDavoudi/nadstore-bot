@@ -8,7 +8,7 @@ if (PHP_SAPI !== 'cli') {
     exit("CLI only.\n");
 }
 
-require_once dirname(__DIR__) . '/vendor/autoload.php';
+require_once '../vendor/autoload.php';
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Handler\MockHandler;

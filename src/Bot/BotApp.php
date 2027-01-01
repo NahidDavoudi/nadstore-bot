@@ -23,9 +23,6 @@ final class BotApp
 
         if ($webhookMode) {
             $webhook = new Webhook();
-            if ($config->webhookSecret !== '') {
-                $webhook->setSecretToken($config->webhookSecret);
-            }
             $bot->setRunningMode($webhook);
         }
 
@@ -294,7 +291,10 @@ final class BotApp
             );
         });
 
-        $bot->onText('^(?!\/)(.+)$', static function (Nutgram $bot, string $text) use ($store, $config): void {
+        $bot->onText('{text}', static function (Nutgram $bot, string $text) use ($store, $config): void {
+            if (str_starts_with(trim($text), '/')) {
+                return;
+            }
             $userId = $bot->userId();
             if ($userId === null) {
                 return;

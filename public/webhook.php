@@ -1,11 +1,13 @@
 <?php
-ini_set('log_errors', '1');
-ini_set('error_log', __DIR__ . '/../storage/php-error.log');
-error_reporting(E_ALL);
+
 declare(strict_types=1);
 
-$root = dirname(__DIR__);
-require_once $root . '/vendor/autoload.php';
+ini_set('log_errors', '1');
+ini_set('error_log', '../storage/php-error.log');
+error_reporting(E_ALL);
+
+$root = '..';
+require_once '../vendor/autoload.php';
 
 use Dotenv\Dotenv;
 use NadBot\Bot\BotApp;

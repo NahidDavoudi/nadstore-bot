@@ -8,8 +8,8 @@ if (PHP_SAPI !== 'cli') {
     exit("CLI only.\n");
 }
 
-$root = dirname(__DIR__);
-require_once $root . '/vendor/autoload.php';
+$root = '..';
+require_once '../vendor/autoload.php';
 
 use Dotenv\Dotenv;
 use NadBot\Bot\BotApp;
