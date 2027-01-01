@@ -19,6 +19,9 @@ use NadBot\Logging\BotLogger;
 use NadBot\Poller\PaidOrderPoller;
 use NadBot\State\StateStore;
 use SergiX44\Nutgram\Nutgram;
+use SergiX44\Nutgram\Telegram\Properties\ParseMode;
+use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardButton;
+use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 $once = in_array('--once', $argv, true);
 
@@ -47,9 +50,19 @@ do {
 
         try {
             $result = $poller->poll(static function (array $order) use ($bot, $owners, $shop): void {
+                $orderId = (int) ($order['id'] ?? 0);
                 $text = MessageFormatter::newPaidOrderAlert($shop['name'], $order);
+                $keyboard = InlineKeyboardMarkup::make()->addRow(
+                    InlineKeyboardButton::make('🧾 مشاهده جزئیات سفارش', callback_data: "order:{$orderId}"),
+                    InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+                );
                 foreach ($owners as $chatId) {
-                    $bot->sendMessage(text: $text, chat_id: $chatId);
+                    $bot->sendMessage(
+                        text: $text,
+                        chat_id: $chatId,
+                        parse_mode: ParseMode::HTML,
+                        reply_markup: $keyboard,
+                    );
                 }
             });
 

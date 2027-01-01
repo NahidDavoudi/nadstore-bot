@@ -12,11 +12,14 @@ use NadBot\Logging\BotLogger;
 use NadBot\State\StateStore;
 use SergiX44\Nutgram\Nutgram;
 use SergiX44\Nutgram\RunningMode\Webhook;
+use SergiX44\Nutgram\Telegram\Properties\ParseMode;
 use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardButton;
 use SergiX44\Nutgram\Telegram\Types\Keyboard\InlineKeyboardMarkup;
 
 final class BotApp
 {
+    private const ORDERS_PER_PAGE = 8;
+
     public static function create(BotConfig $config, StateStore $store, bool $webhookMode = false): Nutgram
     {
         $bot = new Nutgram($config->botToken);
@@ -42,7 +45,7 @@ final class BotApp
         });
 
         // Global middleware: strict allow-list + per-user single-shop binding + update deduplication + logging
-        $bot->middleware(static function (Nutgram $bot, callable $next) use ($config, $store): void {
+        $bot->middleware(static function (Nutgram $bot, callable $next) use ($store): void {
             $start = microtime(true);
             $update = $bot->update();
             $updateId = $update?->update_id;
@@ -61,7 +64,7 @@ final class BotApp
 
             if ($updateId !== null && !$store->markUpdateProcessed((int) $updateId)) {
                 BotLogger::requests()->info('telegram_update_duplicate', $logCtx);
-                return; // Duplicate Telegram update retry — ignore safely
+                return;
             }
 
             if ($userId === null) {
@@ -72,9 +75,9 @@ final class BotApp
             if ($shop === null) {
                 BotLogger::requests()->warning('telegram_update_unauthorized', $logCtx);
                 if ($bot->callbackQuery() !== null) {
-                    $bot->answerCallbackQuery(text: 'دسترسی غیرمجاز.', show_alert: true);
+                    $bot->answerCallbackQuery(text: '⛔️ دسترسی غیرمجاز.', show_alert: true);
                 } else {
-                    $bot->sendMessage('شما مجاز به استفاده از این ربات نیستید.');
+                    $bot->sendMessage('⛔️ شما مجاز به استفاده از این ربات نیستید.');
                 }
                 return;
             }
@@ -93,68 +96,120 @@ final class BotApp
             return new ShopApiClient($shop['api_base'], $shop['api_token']);
         };
 
-        $bot->onCommand('start', static function (Nutgram $bot): void {
-            /** @var array{key: string, name: string} $shop */
-            $shop = $bot->get('shop');
-            $bot->sendMessage(
-                "خوش آمدید! فروشگاه متصل: {$shop['name']}\n\n"
-                . "دستورات:\n"
-                . "• /orders — لیست آخرین سفارش‌های پرداخت‌شده\n"
-                . "• /stock <نام محصول> — جستجو و ویرایش موجودی\n"
-                . "• /cancel — لغو عملیات فعلی"
-            );
-        });
+        $mainMenuKeyboard = static function (): InlineKeyboardMarkup {
+            return InlineKeyboardMarkup::make()
+                ->addRow(
+                    InlineKeyboardButton::make('📦 سفارش‌های پرداخت‌شده', callback_data: 'menu:orders:1')
+                )
+                ->addRow(
+                    InlineKeyboardButton::make('🔍 جستجو و ویرایش موجودی', callback_data: 'menu:stock')
+                )
+                ->addRow(
+                    InlineKeyboardButton::make('🔄 تازه‌سازی', callback_data: 'menu:home'),
+                    InlineKeyboardButton::make('❓ راهنما', callback_data: 'menu:help'),
+                );
+        };
 
-        $bot->onCommand('help', static function (Nutgram $bot): void {
-            $bot->sendMessage(
-                "دستورات:\n"
-                . "• /orders — لیست آخرین سفارش‌های پرداخت‌شده\n"
-                . "• /stock <نام محصول> — جستجو و ویرایش موجودی\n"
-                . "• /cancel — لغو عملیات فعلی"
+        $backHomeKeyboard = static function (): InlineKeyboardMarkup {
+            return InlineKeyboardMarkup::make()->addRow(
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home')
             );
-        });
+        };
 
-        $bot->onCommand('cancel', static function (Nutgram $bot) use ($store): void {
-            $userId = $bot->userId();
-            if ($userId !== null) {
-                $store->clearSession($userId);
+        /**
+         * Edit the current callback message cleanly, or fall back to sending a new message.
+         */
+        $render = static function (Nutgram $bot, string $html, ?InlineKeyboardMarkup $keyboard = null, bool $preferEdit = false): void {
+            if ($preferEdit && $bot->callbackQuery() !== null && $bot->messageId() !== null) {
+                try {
+                    $bot->editMessageText(
+                        text: $html,
+                        parse_mode: ParseMode::HTML,
+                        reply_markup: $keyboard,
+                    );
+                    return;
+                } catch (\Throwable) {
+                    // Message unchanged or cannot be edited; fall through to sendMessage
+                }
             }
-            $bot->sendMessage('عملیات فعلی لغو شد.');
-        });
+            $bot->sendMessage(
+                text: $html,
+                parse_mode: ParseMode::HTML,
+                reply_markup: $keyboard,
+            );
+        };
 
-        $bot->onCommand('orders', static function (Nutgram $bot) use ($clientFor): void {
+        $showOrdersPage = static function (Nutgram $bot, int $page, bool $edit) use ($clientFor, $render, $backHomeKeyboard): void {
+            $page = max(1, $page);
             $api = $clientFor($bot);
+
             try {
-                $res = $api->listPaidOrders(1, 10);
+                $res = $api->listPaidOrders($page, self::ORDERS_PER_PAGE);
             } catch (ApiException $e) {
-                $bot->sendMessage('خطا در دریافت سفارش‌ها: ' . $e->getMessage());
+                $render($bot, '❌ <b>خطا در دریافت سفارش‌ها</b>' . "\n" . MessageFormatter::e($e->getMessage()), $backHomeKeyboard(), $edit);
                 return;
             }
 
             $orders = $res['data'];
+            $total = (int) ($res['total'] ?? count($orders));
+            $lastPage = max(1, (int) ($res['last_page'] ?? 1));
+
             if ($orders === []) {
-                $bot->sendMessage('هیچ سفارش پرداخت‌شده‌ای یافت نشد.');
+                $kb = InlineKeyboardMarkup::make()->addRow(
+                    InlineKeyboardButton::make('🔄 تلاش مجدد', callback_data: 'menu:orders:1'),
+                    InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+                );
+                $render($bot, "📭 <b>هیچ سفارش پرداخت‌شده‌ای یافت نشد.</b>", $kb, $edit);
                 return;
             }
 
             $keyboard = InlineKeyboardMarkup::make();
             foreach ($orders as $order) {
-                $id = (int) ($order['id'] ?? 0);
-                $num = (string) ($order['order_number'] ?? "#{$id}");
-                $total = MessageFormatter::money($order['total_amount'] ?? 0);
-                $status = MessageFormatter::statusLabel((string) ($order['status'] ?? 'paid'));
+                $id     = (int) ($order['id'] ?? 0);
+                $num    = (string) ($order['order_number'] ?? "#{$id}");
+                $status = MessageFormatter::statusBadge((string) ($order['status'] ?? 'paid'));
+                $totalM = MessageFormatter::money($order['total_amount'] ?? 0);
                 $keyboard->addRow(
-                    InlineKeyboardButton::make("{$num} | {$status} | {$total}", callback_data: "order:{$id}")
+                    InlineKeyboardButton::make("{$status} • {$num} • {$totalM}", callback_data: "order:{$id}:{$page}")
                 );
             }
 
-            $bot->sendMessage('آخرین سفارش‌های پرداخت‌شده (برای جزئیات روی سفارش بزنید):', reply_markup: $keyboard);
-        });
+            $navRow = [];
+            if ($page > 1) {
+                $prev = $page - 1;
+                $navRow[] = InlineKeyboardButton::make('➡️ صفحه قبل', callback_data: "menu:orders:{$prev}");
+            }
+            if ($page < $lastPage) {
+                $next = $page + 1;
+                $navRow[] = InlineKeyboardButton::make('صفحه بعد ⬅️', callback_data: "menu:orders:{$next}");
+            }
+            if ($navRow !== []) {
+                $keyboard->addRow(...$navRow);
+            }
 
-        $bot->onCommand('stock {query}', static function (Nutgram $bot, string $query) use ($clientFor): void {
+            $keyboard->addRow(
+                InlineKeyboardButton::make('🔄 بروزرسانی', callback_data: "menu:orders:{$page}"),
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+            );
+
+            $header = implode("\n", [
+                '📦 <b>سفارش‌های پرداخت‌شده</b>',
+                '━━━━━━━━━━━━━━━━━━',
+                "📊 مجموع: <b>{$total}</b> سفارش  |  صفحه <b>{$page}</b> از <b>{$lastPage}</b>",
+                '',
+                '👇 برای مشاهده جزئیات کامل روی هر سفارش بزنید:',
+            ]);
+
+            $render($bot, $header, $keyboard, $edit);
+        };
+
+        $showProductSearch = static function (Nutgram $bot, string $query, bool $edit = false) use ($clientFor, $render): void {
             $q = trim($query);
             if ($q === '') {
-                $bot->sendMessage('مثال: /stock کیف');
+                $kb = InlineKeyboardMarkup::make()->addRow(
+                    InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home')
+                );
+                $render($bot, MessageFormatter::stockSearchPrompt(), $kb, $edit);
                 return;
             }
 
@@ -162,55 +217,220 @@ final class BotApp
             try {
                 $products = $api->searchProducts($q, 10);
             } catch (ApiException $e) {
-                $bot->sendMessage('خطا در جستجوی محصول: ' . $e->getMessage());
+                $kb = InlineKeyboardMarkup::make()->addRow(
+                    InlineKeyboardButton::make('🔍 جستجوی دوباره', callback_data: 'menu:stock'),
+                    InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+                );
+                $render($bot, '❌ <b>خطا در جستجوی محصول</b>' . "\n" . MessageFormatter::e($e->getMessage()), $kb, $edit);
                 return;
             }
 
             if ($products === []) {
-                $bot->sendMessage("محصولی برای «{$q}» یافت نشد.");
+                $kb = InlineKeyboardMarkup::make()->addRow(
+                    InlineKeyboardButton::make('🔍 جستجوی دوباره', callback_data: 'menu:stock'),
+                    InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+                );
+                $render($bot, '🔎 محصولی برای <b>«' . MessageFormatter::e($q) . '»</b> یافت نشد.', $kb, $edit);
                 return;
             }
 
             $keyboard = InlineKeyboardMarkup::make();
             foreach ($products as $product) {
-                $pid = (int) ($product['id'] ?? 0);
-                $name = (string) ($product['name'] ?? "محصول #{$pid}");
+                $pid   = (int) ($product['id'] ?? 0);
+                $name  = (string) ($product['name'] ?? "محصول #{$pid}");
                 $stock = (int) ($product['stock'] ?? 0);
+                $dot   = MessageFormatter::stockDot($stock);
                 $keyboard->addRow(
-                    InlineKeyboardButton::make("{$name} (موجودی: {$stock})", callback_data: "prod:{$pid}")
+                    InlineKeyboardButton::make("{$dot} {$name}  ({$stock})", callback_data: "prod:{$pid}")
                 );
             }
+            $keyboard->addRow(
+                InlineKeyboardButton::make('🔍 جستجوی جدید', callback_data: 'menu:stock'),
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+            );
 
-            $bot->sendMessage("نتایج جستجو برای «{$q}»:", reply_markup: $keyboard);
+            $text = implode("\n", [
+                '🔎 <b>نتایج جستجو برای «' . MessageFormatter::e($q) . '»</b>',
+                '━━━━━━━━━━━━━━━━━━',
+                'تعداد نتایج: <b>' . count($products) . '</b>',
+                '👇 محصول مورد نظر را انتخاب کنید:',
+            ]);
+
+            $render($bot, $text, $keyboard, $edit);
+        };
+
+        $createConfirmCard = static function (
+            Nutgram $bot,
+            int $userId,
+            string $shopKey,
+            int $variantId,
+            string $productName,
+            string $variantLabel,
+            int $expectedQty,
+            int $newQty,
+            bool $edit,
+        ) use ($store, $config, $render): void {
+            $token = $store->createConfirmation(
+                shopKey: $shopKey,
+                userId: $userId,
+                variantId: $variantId,
+                productName: $productName,
+                variantLabel: $variantLabel,
+                expectedQuantity: $expectedQty,
+                newQuantity: $newQty,
+                ttlSeconds: $config->confirmTtlSeconds,
+            );
+
+            $keyboard = InlineKeyboardMarkup::make()
+                ->addRow(
+                    InlineKeyboardButton::make('✅ تایید و ذخیره', callback_data: "confirm:{$token}"),
+                    InlineKeyboardButton::make('❌ انصراف', callback_data: "cancel:{$token}"),
+                );
+
+            $render(
+                $bot,
+                MessageFormatter::stockConfirmCard($productName, $variantLabel, $expectedQty, $newQty),
+                $keyboard,
+                $edit
+            );
+        };
+
+        // ── Commands ──────────────────────────────────────────────────────────
+
+        $bot->onCommand('start', static function (Nutgram $bot) use ($store, $mainMenuKeyboard, $render): void {
+            $userId = $bot->userId();
+            if ($userId !== null) {
+                $store->clearSession($userId);
+            }
+            /** @var array{key: string, name: string} $shop */
+            $shop = $bot->get('shop');
+            $render($bot, MessageFormatter::welcomeCard($shop['name']), $mainMenuKeyboard(), false);
         });
 
-        $bot->onCallbackQueryData('order:{id}', static function (Nutgram $bot, string $id) use ($clientFor): void {
+        $bot->onCommand('help', static function (Nutgram $bot) use ($mainMenuKeyboard, $render): void {
+            $render($bot, MessageFormatter::helpCard(), $mainMenuKeyboard(), false);
+        });
+
+        $bot->onCommand('cancel', static function (Nutgram $bot) use ($store, $mainMenuKeyboard, $render): void {
+            $userId = $bot->userId();
+            if ($userId !== null) {
+                $store->clearSession($userId);
+            }
+            $render($bot, '❎ <b>عملیات فعلی لغو شد.</b>', $mainMenuKeyboard(), false);
+        });
+
+        $bot->onCommand('orders', static function (Nutgram $bot) use ($store, $showOrdersPage): void {
+            $userId = $bot->userId();
+            if ($userId !== null) {
+                $store->clearSession($userId);
+            }
+            $showOrdersPage($bot, 1, false);
+        });
+
+        $bot->onCommand('stock {query}', static function (Nutgram $bot, string $query) use ($store, $showProductSearch): void {
+            $userId = $bot->userId();
+            if ($userId !== null) {
+                $store->clearSession($userId);
+            }
+            $showProductSearch($bot, $query, false);
+        });
+
+        // ── Menu Navigation Callbacks ─────────────────────────────────────────
+
+        $bot->onCallbackQueryData('menu:home', static function (Nutgram $bot) use ($store, $mainMenuKeyboard, $render): void {
             $bot->answerCallbackQuery();
-            $orderId = (int) $id;
+            $userId = $bot->userId();
+            if ($userId !== null) {
+                $store->clearSession($userId);
+            }
+            /** @var array{key: string, name: string} $shop */
+            $shop = $bot->get('shop');
+            $render($bot, MessageFormatter::welcomeCard($shop['name']), $mainMenuKeyboard(), true);
+        });
+
+        $bot->onCallbackQueryData('menu:help', static function (Nutgram $bot) use ($backHomeKeyboard, $render): void {
+            $bot->answerCallbackQuery();
+            $render($bot, MessageFormatter::helpCard(), $backHomeKeyboard(), true);
+        });
+
+        $bot->onCallbackQueryData('menu:orders:{page}', static function (Nutgram $bot, string $page) use ($store, $showOrdersPage): void {
+            $bot->answerCallbackQuery();
+            $userId = $bot->userId();
+            if ($userId !== null) {
+                $store->clearSession($userId);
+            }
+            $showOrdersPage($bot, (int) $page, true);
+        });
+
+        $bot->onCallbackQueryData('menu:stock', static function (Nutgram $bot) use ($store, $config, $render): void {
+            $bot->answerCallbackQuery();
+            $userId = $bot->userId();
+            /** @var array{key: string} $shop */
+            $shop = $bot->get('shop');
+            if ($userId !== null) {
+                $store->setSession($userId, $shop['key'], 'awaiting_product_search', [], $config->confirmTtlSeconds);
+            }
+            $kb = InlineKeyboardMarkup::make()->addRow(
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home')
+            );
+            $render($bot, MessageFormatter::stockSearchPrompt(), $kb, true);
+        });
+
+        // ── Order Details Callbacks ───────────────────────────────────────────
+
+        $handleOrderDetails = static function (Nutgram $bot, int $orderId, int $backPage, bool $edit) use ($clientFor, $render): void {
             if ($orderId <= 0) {
                 return;
             }
             $api = $clientFor($bot);
+            $kb = InlineKeyboardMarkup::make()->addRow(
+                InlineKeyboardButton::make('🔙 بازگشت به سفارش‌ها', callback_data: "menu:orders:{$backPage}"),
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+            );
             try {
                 $order = $api->getOrder($orderId);
             } catch (ApiException $e) {
-                $bot->sendMessage('خطا در دریافت جزئیات سفارش: ' . $e->getMessage());
+                $render($bot, '❌ <b>خطا در دریافت جزئیات سفارش</b>' . "\n" . MessageFormatter::e($e->getMessage()), $kb, $edit);
                 return;
             }
-            $bot->sendMessage(MessageFormatter::orderDetails($order));
+            $render($bot, MessageFormatter::orderDetails($order), $kb, $edit);
+        };
+
+        $bot->onCallbackQueryData('order:{id}:{page}', static function (Nutgram $bot, string $id, string $page) use ($handleOrderDetails): void {
+            if (!ctype_digit($id) || !ctype_digit($page)) {
+                return;
+            }
+            $bot->answerCallbackQuery();
+            $handleOrderDetails($bot, (int) $id, max(1, (int) $page), true);
         });
 
-        $bot->onCallbackQueryData('prod:{id}', static function (Nutgram $bot, string $id) use ($clientFor): void {
+        // Kept for paid-order notification alerts (opens as a clean detail card)
+        $bot->onCallbackQueryData('order:{id}', static function (Nutgram $bot, string $id) use ($handleOrderDetails): void {
+            if (!ctype_digit($id)) {
+                return;
+            }
+            $bot->answerCallbackQuery();
+            $handleOrderDetails($bot, (int) $id, 1, false);
+        });
+
+        // ── Product & Variant Stock Callbacks ─────────────────────────────────
+
+        $bot->onCallbackQueryData('prod:{id}', static function (Nutgram $bot, string $id) use ($clientFor, $render): void {
             $bot->answerCallbackQuery();
             $productId = (int) $id;
             if ($productId <= 0) {
                 return;
             }
             $api = $clientFor($bot);
+            $navKb = InlineKeyboardMarkup::make()->addRow(
+                InlineKeyboardButton::make('🔍 جستجوی دیگر', callback_data: 'menu:stock'),
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+            );
+
             try {
                 $product = $api->getProduct($productId);
             } catch (ApiException $e) {
-                $bot->sendMessage('خطا در دریافت محصول: ' . $e->getMessage());
+                $render($bot, '❌ <b>خطا در دریافت محصول</b>' . "\n" . MessageFormatter::e($e->getMessage()), $navKb, true);
                 return;
             }
 
@@ -221,25 +441,30 @@ final class BotApp
             ));
 
             if ($activeVariants === []) {
-                $bot->sendMessage('هیچ واریانت فعالی برای این محصول یافت نشد.');
+                $render($bot, '⚠️ هیچ واریانت فعالی برای این محصول یافت نشد.', $navKb, true);
                 return;
             }
 
             $name = (string) ($product['name'] ?? "محصول #{$productId}");
             $keyboard = InlineKeyboardMarkup::make();
             foreach ($activeVariants as $v) {
-                $vid = (int) ($v['id'] ?? 0);
+                $vid   = (int) ($v['id'] ?? 0);
                 $label = trim((string) ($v['title'] ?? $v['sku'] ?? "واریانت #{$vid}"));
-                $qty = (int) ($v['inventory']['quantity'] ?? $v['stock'] ?? 0);
+                $qty   = (int) ($v['inventory']['quantity'] ?? $v['stock'] ?? 0);
+                $dot   = MessageFormatter::stockDot($qty);
                 $keyboard->addRow(
-                    InlineKeyboardButton::make("{$label} — موجودی فعلی: {$qty}", callback_data: "var:{$vid}:{$productId}")
+                    InlineKeyboardButton::make("{$dot} {$label}  •  موجودی: {$qty}", callback_data: "var:{$vid}:{$productId}")
                 );
             }
+            $keyboard->addRow(
+                InlineKeyboardButton::make('🔍 جستجوی دیگر', callback_data: 'menu:stock'),
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+            );
 
-            $bot->sendMessage("محصول: {$name}\nواریانت مورد نظر را انتخاب کنید:", reply_markup: $keyboard);
+            $render($bot, MessageFormatter::productVariantsCard($name, count($activeVariants)), $keyboard, true);
         });
 
-        $bot->onCallbackQueryData('var:{variantId}:{productId}', static function (Nutgram $bot, string $variantId, string $productId) use ($clientFor, $store, $config): void {
+        $bot->onCallbackQueryData('var:{variantId}:{productId}', static function (Nutgram $bot, string $variantId, string $productId) use ($clientFor, $store, $config, $render): void {
             $bot->answerCallbackQuery();
             $vid = (int) $variantId;
             $pid = (int) $productId;
@@ -255,7 +480,11 @@ final class BotApp
             try {
                 $product = $api->getProduct($pid);
             } catch (ApiException $e) {
-                $bot->sendMessage('خطا در دریافت موجودی فعلی: ' . $e->getMessage());
+                $kb = InlineKeyboardMarkup::make()->addRow(
+                    InlineKeyboardButton::make('🔙 بازگشت', callback_data: "prod:{$pid}"),
+                    InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+                );
+                $render($bot, '❌ <b>خطا در دریافت موجودی فعلی</b>' . "\n" . MessageFormatter::e($e->getMessage()), $kb, true);
                 return;
             }
 
@@ -267,31 +496,75 @@ final class BotApp
                 }
             }
             if ($matched === null) {
-                $bot->sendMessage('واریانت یافت نشد.');
+                $render($bot, '⚠️ واریانت مورد نظر یافت نشد.', null, true);
                 return;
             }
 
-            $productName = (string) ($product['name'] ?? "محصول #{$pid}");
+            $productName  = (string) ($product['name'] ?? "محصول #{$pid}");
             $variantLabel = trim((string) ($matched['title'] ?? $matched['sku'] ?? "واریانت #{$vid}"));
-            $currentQty = (int) ($matched['inventory']['quantity'] ?? $matched['stock'] ?? 0);
+            $currentQty   = (int) ($matched['inventory']['quantity'] ?? $matched['stock'] ?? 0);
 
             $store->setSession($userId, $shop['key'], 'awaiting_stock_qty', [
-                'variant_id' => $vid,
-                'product_id' => $pid,
-                'product_name' => $productName,
-                'variant_label' => $variantLabel,
+                'variant_id'        => $vid,
+                'product_id'        => $pid,
+                'product_name'      => $productName,
+                'variant_label'     => $variantLabel,
                 'expected_quantity' => $currentQty,
             ], $config->confirmTtlSeconds);
 
-            $bot->sendMessage(
-                "محصول: {$productName}\n"
-                . "واریانت: {$variantLabel}\n"
-                . "موجودی فعلی: {$currentQty}\n\n"
-                . "مقدار جدید موجودی را به‌صورت عدد صحیح نامنفی ارسال کنید (یا /cancel برای انصراف):"
+            $kb = InlineKeyboardMarkup::make()
+                ->addRow(
+                    InlineKeyboardButton::make('➕ ۱', callback_data: 'qadj:' . ($currentQty + 1)),
+                    InlineKeyboardButton::make('➕ ۵', callback_data: 'qadj:' . ($currentQty + 5)),
+                    InlineKeyboardButton::make('➕ ۱۰', callback_data: 'qadj:' . ($currentQty + 10)),
+                )
+                ->addRow(
+                    InlineKeyboardButton::make('➖ ۱', callback_data: 'qadj:' . max(0, $currentQty - 1)),
+                    InlineKeyboardButton::make('0️⃣ ناموجود (۰)', callback_data: 'qadj:0'),
+                )
+                ->addRow(
+                    InlineKeyboardButton::make('🔙 بازگشت به واریانت‌ها', callback_data: "prod:{$pid}"),
+                    InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+                );
+
+            $render($bot, MessageFormatter::stockEditPrompt($productName, $variantLabel, $currentQty), $kb, true);
+        });
+
+        // Quick-adjust stock buttons (still goes through the one-time confirmation card!)
+        $bot->onCallbackQueryData('qadj:{newQty}', static function (Nutgram $bot, string $newQty) use ($store, $createConfirmCard): void {
+            $userId = $bot->userId();
+            if ($userId === null || !ctype_digit($newQty)) {
+                $bot->answerCallbackQuery();
+                return;
+            }
+            /** @var array{key: string} $shop */
+            $shop = $bot->get('shop');
+            $session = $store->getSession($userId, $shop['key']);
+            if ($session === null || $session['state'] !== 'awaiting_stock_qty') {
+                $bot->answerCallbackQuery(text: '⌛ این صفحه منقضی شده؛ دوباره محصول را انتخاب کنید.', show_alert: true);
+                return;
+            }
+
+            $bot->answerCallbackQuery();
+            $p = $session['payload'];
+            $store->clearSession($userId);
+
+            $createConfirmCard(
+                $bot,
+                $userId,
+                $shop['key'],
+                (int) $p['variant_id'],
+                (string) $p['product_name'],
+                (string) $p['variant_label'],
+                (int) $p['expected_quantity'],
+                (int) $newQty,
+                true,
             );
         });
 
-        $bot->onText('{text}', static function (Nutgram $bot, string $text) use ($store, $config): void {
+        // ── Free-text handler (product search or custom stock quantity) ───────
+
+        $bot->onText('{text}', static function (Nutgram $bot, string $text) use ($store, $showProductSearch, $createConfirmCard, $render): void {
             if (str_starts_with(trim($text), '/')) {
                 return;
             }
@@ -302,7 +575,17 @@ final class BotApp
             /** @var array{key: string} $shop */
             $shop = $bot->get('shop');
             $session = $store->getSession($userId, $shop['key']);
-            if ($session === null || $session['state'] !== 'awaiting_stock_qty') {
+            if ($session === null) {
+                return;
+            }
+
+            if ($session['state'] === 'awaiting_product_search') {
+                $store->clearSession($userId);
+                $showProductSearch($bot, $text, false);
+                return;
+            }
+
+            if ($session['state'] !== 'awaiting_stock_qty') {
                 return;
             }
 
@@ -314,41 +597,29 @@ final class BotApp
             ]);
 
             if (!ctype_digit($normalized)) {
-                $bot->sendMessage('لطفاً فقط یک عدد صحیح نامنفی ارسال کنید (مثلاً 12) یا /cancel بزنید.');
+                $render($bot, '⚠️ لطفاً فقط یک <b>عدد صحیح نامنفی</b> ارسال کنید (مثلاً <code>12</code>) یا /cancel بزنید.', null, false);
                 return;
             }
 
-            $newQty = (int) $normalized;
             $p = $session['payload'];
             $store->clearSession($userId);
 
-            $token = $store->createConfirmation(
-                shopKey: $shop['key'],
-                userId: $userId,
-                variantId: (int) $p['variant_id'],
-                productName: (string) $p['product_name'],
-                variantLabel: (string) $p['variant_label'],
-                expectedQuantity: (int) $p['expected_quantity'],
-                newQuantity: $newQty,
-                ttlSeconds: $config->confirmTtlSeconds,
-            );
-
-            $keyboard = InlineKeyboardMarkup::make()->addRow(
-                InlineKeyboardButton::make('✅ تایید تغییر موجودی', callback_data: "confirm:{$token}"),
-                InlineKeyboardButton::make('❌ انصراف', callback_data: "cancel:{$token}"),
-            );
-
-            $bot->sendMessage(
-                "آیا تغییر موجودی زیر را تایید می‌کنید؟\n\n"
-                . "محصول: {$p['product_name']}\n"
-                . "واریانت: {$p['variant_label']}\n"
-                . "موجودی فعلی: {$p['expected_quantity']}\n"
-                . "موجودی جدید: {$newQty}",
-                reply_markup: $keyboard
+            $createConfirmCard(
+                $bot,
+                $userId,
+                $shop['key'],
+                (int) $p['variant_id'],
+                (string) $p['product_name'],
+                (string) $p['variant_label'],
+                (int) $p['expected_quantity'],
+                (int) $normalized,
+                false,
             );
         });
 
-        $bot->onCallbackQueryData('confirm:{token}', static function (Nutgram $bot, string $token) use ($clientFor, $store): void {
+        // ── One-time Confirmation Callbacks (double-tap safe) ─────────────────
+
+        $bot->onCallbackQueryData('confirm:{token}', static function (Nutgram $bot, string $token) use ($clientFor, $store, $render): void {
             $userId = $bot->userId();
             if ($userId === null) {
                 $bot->answerCallbackQuery();
@@ -359,12 +630,17 @@ final class BotApp
 
             $confirmation = $store->consumeConfirmation($token, $userId, $shop['key']);
             if ($confirmation === null) {
-                $bot->answerCallbackQuery(text: 'این تایید قبلاً استفاده شده یا منقضی شده است.', show_alert: true);
+                $bot->answerCallbackQuery(text: '⚠️ این تایید قبلاً استفاده شده یا منقضی شده است.', show_alert: true);
                 return;
             }
 
-            $bot->answerCallbackQuery(text: 'در حال اعمال تغییر...');
+            $bot->answerCallbackQuery(text: '⏳ در حال ذخیره موجودی...');
             $api = $clientFor($bot);
+
+            $doneKb = InlineKeyboardMarkup::make()->addRow(
+                InlineKeyboardButton::make('🔍 جستجوی محصول دیگر', callback_data: 'menu:stock'),
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+            );
 
             try {
                 $updated = $api->updateVariantStock(
@@ -373,25 +649,26 @@ final class BotApp
                     (int) $confirmation['expected_quantity'],
                 );
                 $finalQty = (int) ($updated['inventory']['quantity'] ?? $confirmation['new_quantity']);
-                $bot->sendMessage(
-                    "✅ موجودی با موفقیت به‌روزرسانی شد.\n"
-                    . "محصول: {$confirmation['product_name']}\n"
-                    . "واریانت: {$confirmation['variant_label']}\n"
-                    . "موجودی جدید: {$finalQty}"
+                $render(
+                    $bot,
+                    MessageFormatter::stockUpdatedCard(
+                        (string) $confirmation['product_name'],
+                        (string) $confirmation['variant_label'],
+                        $finalQty,
+                    ),
+                    $doneKb,
+                    true,
                 );
             } catch (ApiException $e) {
                 if ($e->httpStatus === 409) {
-                    $bot->sendMessage(
-                        "⚠️ موجودی این محصول قبل از تایید شما تغییر کرده بود و بازنویسی نشد.\n"
-                        . "لطفاً دوباره /stock بزنید و مقدار فعلی را بررسی کنید."
-                    );
+                    $render($bot, MessageFormatter::stockConflictCard(), $doneKb, true);
                     return;
                 }
-                $bot->sendMessage('خطا در تغییر موجودی: ' . $e->getMessage());
+                $render($bot, '❌ <b>خطا در تغییر موجودی</b>' . "\n" . MessageFormatter::e($e->getMessage()), $doneKb, true);
             }
         });
 
-        $bot->onCallbackQueryData('cancel:{token}', static function (Nutgram $bot, string $token) use ($store): void {
+        $bot->onCallbackQueryData('cancel:{token}', static function (Nutgram $bot, string $token) use ($store, $render): void {
             $userId = $bot->userId();
             if ($userId === null) {
                 $bot->answerCallbackQuery();
@@ -402,11 +679,16 @@ final class BotApp
 
             $consumed = $store->consumeConfirmation($token, $userId, $shop['key']);
             if ($consumed === null) {
-                $bot->answerCallbackQuery(text: 'این درخواست قبلاً پردازش یا منقضی شده است.', show_alert: true);
+                $bot->answerCallbackQuery(text: '⚠️ این درخواست قبلاً پردازش یا منقضی شده است.', show_alert: true);
                 return;
             }
+
             $bot->answerCallbackQuery(text: 'لغو شد.');
-            $bot->sendMessage('تغییر موجودی لغو شد.');
+            $kb = InlineKeyboardMarkup::make()->addRow(
+                InlineKeyboardButton::make('🔍 جستجوی محصول دیگر', callback_data: 'menu:stock'),
+                InlineKeyboardButton::make('🏠 منوی اصلی', callback_data: 'menu:home'),
+            );
+            $render($bot, '❌ <b>تغییر موجودی لغو شد.</b>', $kb, true);
         });
 
         return $bot;
