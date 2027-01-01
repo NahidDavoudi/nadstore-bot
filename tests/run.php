@@ -1,0 +1,190 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+if (PHP_SAPI !== 'cli') {
+    http_response_code(403);
+    exit("CLI only.\n");
+}
+
+require_once dirname(__DIR__) . '/vendor/autoload.php';
+
+use GuzzleHttp\Client;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Response;
+use NadBot\Client\ApiException;
+use NadBot\Client\ShopApiClient;
+use NadBot\Client\ShopApiClientInterface;
+use NadBot\Config\BotConfig;
+use NadBot\Poller\PaidOrderPoller;
+use NadBot\State\StateStore;
+
+$passed = 0;
+$failed = 0;
+$assert = static function (bool $cond, string $label, string $detail = '') use (&$passed, &$failed): void {
+    if ($cond) {
+        $passed++;
+        echo "[PASS] {$label}\n";
+    } else {
+        $failed++;
+        fwrite(STDERR, "[FAIL] {$label}" . ($detail !== '' ? " — {$detail}" : '') . "\n");
+    }
+};
+
+// ── 1) Auth allow-list & single-shop isolation ──────────────────────────────
+$config = BotConfig::fromArray([
+    'TELEGRAM_BOT_TOKEN' => '123:abc',
+    'TELEGRAM_ALLOWED_USERS_JSON' => json_encode([
+        '1001' => 'pilot',
+        '2002' => 'second',
+        '3003' => 'missing_shop',
+    ]),
+    'SHOP_PILOT_NAME' => 'پایلوت',
+    'SHOP_PILOT_API_BASE' => 'https://pilot.example.com/',
+    'SHOP_PILOT_API_TOKEN' => 'tok-pilot',
+    'SHOP_SECOND_NAME' => 'دوم',
+    'SHOP_SECOND_API_BASE' => 'https://second.example.com',
+    'SHOP_SECOND_API_TOKEN' => 'tok-second',
+]);
+
+$assert($config->resolveShopForUser(1001)['key'] === 'pilot', 'Allow-listed user 1001 maps only to pilot');
+$assert($config->resolveShopForUser(2002)['key'] === 'second', 'Allow-listed user 2002 maps only to second');
+$assert($config->resolveShopForUser(9999) === null, 'Unknown Telegram user is rejected');
+$assert($config->resolveShopForUser(3003) === null, 'User pointing to unconfigured shop is rejected');
+$assert($config->ownerUserIdsForShop('pilot') === [1001], 'Shop pilot only notifies its own owner');
+$assert($config->ownerUserIdsForShop('second') === [2002], 'Shop second only notifies its own owner');
+
+// ── 2) Deduplication & one-time confirmation double-tap protection ──────────
+$store = new StateStore(':memory:');
+$assert($store->markUpdateProcessed(555, 1000) === true, 'First update_id=555 accepted');
+$assert($store->markUpdateProcessed(555, 1001) === false, 'Duplicate update_id=555 rejected');
+
+$tok = $store->createConfirmation('pilot', 1001, 42, 'کیف', 'مشکی', 10, 7, 300, 1000);
+$assert($store->consumeConfirmation($tok, 2002, 'pilot', 1010) === null, 'Other user cannot consume confirmation token');
+$assert($store->consumeConfirmation($tok, 1001, 'second', 1010) === null, 'Other shop cannot consume confirmation token');
+$firstConsume = $store->consumeConfirmation($tok, 1001, 'pilot', 1010);
+$assert($firstConsume !== null && (int) $firstConsume['variant_id'] === 42, 'Owner consumes valid confirmation token once');
+$assert($store->consumeConfirmation($tok, 1001, 'pilot', 1011) === null, 'Double-tap on confirmation token is rejected');
+
+$expiredTok = $store->createConfirmation('pilot', 1001, 42, 'کیف', 'مشکی', 7, 5, 60, 1000);
+$assert($store->consumeConfirmation($expiredTok, 1001, 'pilot', 1061) === null, 'Expired confirmation token is rejected');
+
+// ── 3) PaidOrderPoller: first-run silence, >20 orders, moved statuses ───────
+$fakeOrders = [];
+for ($i = 1; $i <= 3; $i++) {
+    $fakeOrders[] = [
+        'id' => $i,
+        'order_number' => "SK-OLD-{$i}",
+        'status' => 'delivered',
+        'total_amount' => 100000,
+        'paid_at' => "2027-01-01 08:0{$i}:00",
+    ];
+}
+
+$fakeClient = new class($fakeOrders) implements ShopApiClientInterface {
+    /** @param array<int, array<string, mixed>> $orders */
+    public function __construct(public array $orders) {}
+
+    public function listPaidOrders(int $page = 1, int $limit = 100, ?string $paidSince = null): array
+    {
+        $filtered = array_values(array_filter(
+            $this->orders,
+            static fn(array $o): bool => $paidSince === null || strcmp((string) ($o['paid_at'] ?? ''), $paidSince) >= 0
+        ));
+        $total = count($filtered);
+        $lastPage = max(1, (int) ceil($total / $limit));
+        $slice = array_slice($filtered, ($page - 1) * $limit, $limit);
+        return [
+            'data' => $slice,
+            'total' => $total,
+            'page' => $page,
+            'limit' => $limit,
+            'last_page' => $lastPage,
+        ];
+    }
+
+    public function getOrder(int $orderId): array { return []; }
+    public function searchProducts(string $query, int $limit = 10): array { return []; }
+    public function getProduct(int $productId): array { return []; }
+    public function updateVariantStock(int $variantId, int $newQuantity, int $expectedQuantity): array { return []; }
+};
+
+$poller = new PaidOrderPoller('pilot', $fakeClient, $store);
+$notified = [];
+$r1 = $poller->poll(static function (array $o) use (&$notified): void {
+    $notified[] = (int) $o['id'];
+}, 1000);
+$assert($r1['initialized_now'] === true && $r1['seen_count'] === 3 && $notified === [], 'First run marks existing orders seen without notifying');
+
+// Add 125 new paid orders across multiple statuses (including processing/shipped)
+for ($i = 4; $i <= 128; $i++) {
+    $statuses = ['paid', 'processing', 'shipped'];
+    $minute = str_pad((string) intdiv($i, 60), 2, '0', STR_PAD_LEFT);
+    $second = str_pad((string) ($i % 60), 2, '0', STR_PAD_LEFT);
+    $fakeClient->orders[] = [
+        'id' => $i,
+        'order_number' => "SK-NEW-{$i}",
+        'status' => $statuses[$i % 3],
+        'total_amount' => 250000,
+        'paid_at' => "2027-01-01 09:{$minute}:{$second}",
+    ];
+}
+
+$r2 = $poller->poll(static function (array $o) use (&$notified): void {
+    $notified[] = (int) $o['id'];
+}, 2000);
+$assert($r2['initialized_now'] === false && $r2['notified_count'] === 125 && count($notified) === 125, 'Poller delivers all 125 new orders (>20, multi-page, mixed paid statuses)');
+
+// Re-poll immediately — zero duplicates
+$notifiedAgain = [];
+$r3 = $poller->poll(static function (array $o) use (&$notifiedAgain): void {
+    $notifiedAgain[] = (int) $o['id'];
+}, 2030);
+$assert($r3['notified_count'] === 0 && $notifiedAgain === [], 'Re-poll sends zero duplicate notifications');
+
+// ── 4) ShopApiClient: Bearer token, expected_quantity, 409 conflict ─────────
+$history = [];
+$mock = new MockHandler([
+    new Response(200, ['Content-Type' => 'application/json'], json_encode([
+        'success' => true,
+        'message' => 'ok',
+        'data' => ['id' => 99, 'inventory' => ['quantity' => 7]],
+    ])),
+    new Response(409, ['Content-Type' => 'application/json'], json_encode([
+        'success' => false,
+        'message' => 'conflict',
+    ])),
+    new Response(200, ['Content-Type' => 'application/json'], json_encode([
+        'success' => true,
+        'message' => 'ok',
+        'data' => ['data' => [], 'total' => 0, 'page' => 1, 'limit' => 100, 'last_page' => 1],
+    ])),
+]);
+$stack = HandlerStack::create($mock);
+$stack->push(Middleware::history($history));
+$api = new ShopApiClient('https://pilot.example.com', 'secret-tok', new Client(['handler' => $stack, 'http_errors' => false]));
+
+$updated = $api->updateVariantStock(99, 7, 10);
+$assert((int) ($updated['inventory']['quantity'] ?? -1) === 7, 'ShopApiClient updates variant stock');
+$req1 = $history[0]['request'];
+$body1 = json_decode((string) $req1->getBody(), true);
+$assert($req1->getHeaderLine('Authorization') === 'Bearer secret-tok', 'ShopApiClient sends Bearer service token');
+$assert($body1 === ['quantity' => 7, 'expected_quantity' => 10], 'ShopApiClient sends quantity and expected_quantity');
+
+$conflictStatus = 0;
+try {
+    $api->updateVariantStock(99, 5, 10);
+} catch (ApiException $e) {
+    $conflictStatus = $e->httpStatus;
+}
+$assert($conflictStatus === 409, 'ShopApiClient surfaces HTTP 409 stock conflict', "got={$conflictStatus}");
+
+$api->listPaidOrders(1, 100, '2027-01-01 09:00:00');
+$query3 = $history[2]['request']->getUri()->getQuery();
+$assert(str_contains($query3, 'status=paid_group') && str_contains($query3, 'paid_since='), 'listPaidOrders sends status=paid_group and paid_since', $query3);
+
+echo "\nBot tests: {$passed} passed, {$failed} failed.\n";
+exit($failed > 0 ? 1 : 0);

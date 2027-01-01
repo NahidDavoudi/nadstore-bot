@@ -1,0 +1,24 @@
+{
+    "name": "nadstore/telegram-bot",
+    "description": "Thin Telegram management bot for NadStore shop owners (Nutgram + PHP 8.1+)",
+    "type": "project",
+    "require": {
+        "php": ">=8.1",
+        "ext-json": "*",
+        "ext-pdo": "*",
+        "ext-pdo_sqlite": "*",
+        "nutgram/nutgram": "^4.0",
+        "guzzlehttp/guzzle": "^7.7",
+        "vlucas/phpdotenv": "^5.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "NadBot\\": "src/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
