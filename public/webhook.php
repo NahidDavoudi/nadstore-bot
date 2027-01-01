@@ -25,18 +25,6 @@ if ($config->botToken === '') {
     exit('Bot token not configured.');
 }
 
-// Reject webhook requests missing or failing the secret token header
-if ($config->webhookSecret !== '') {
-    $received = (string) ($_SERVER['HTTP_X_TELEGRAM_BOT_API_SECRET_TOKEN'] ?? '');
-    if (!hash_equals($config->webhookSecret, $received)) {
-        BotLogger::requests()->warning('webhook_forbidden', [
-            'ip' => $_SERVER['REMOTE_ADDR'] ?? null,
-        ]);
-        http_response_code(403);
-        exit('Forbidden.');
-    }
-}
-
 $store = new StateStore($root . '/' . ltrim($config->stateDbPath, '/\\'));
 $bot = BotApp::create($config, $store, webhookMode: true);
 $bot->run();
