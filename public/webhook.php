@@ -1,5 +1,7 @@
 <?php
-
+ini_set('log_errors', '1');
+ini_set('error_log', __DIR__ . '/../storage/php-error.log');
+error_reporting(E_ALL);
 declare(strict_types=1);
 
 $root = dirname(__DIR__);
